@@ -4508,6 +4508,40 @@ impl BinaryOp {
             _ => None,
         }
     }
+
+    /// The float counterpart of `int_fast`: two `f64` operands, decided without
+    /// the object-method match or the `as_number` conversions `eval_binary` does.
+    /// The result coercion matches `numeric_bin` exactly — a whole-number result
+    /// is an `Int`, which is what `1.5 * 2.0` has always produced.
+    fn float_fast(self, x: f64, y: f64) -> Option<Value> {
+        match self {
+            // `+` on two floats is the one arm of `eval_binary` that does not go
+            // through `numeric_bin`, so it never coerces to an int.
+            BinaryOp::Add => Some(Value::Float(x + y)),
+            BinaryOp::Sub => Some(float_result(x - y)),
+            BinaryOp::Mul => Some(float_result(x * y)),
+            BinaryOp::Div => Some(float_result(x / y)),
+            BinaryOp::Rem => Some(float_result(x % y)),
+            BinaryOp::Eq => Some(Value::Bool((x - y).abs() < f64::EPSILON)),
+            BinaryOp::Ne => Some(Value::Bool(!((x - y).abs() < f64::EPSILON))),
+            BinaryOp::Lt => Some(Value::Bool(x < y)),
+            BinaryOp::Le => Some(Value::Bool(x <= y)),
+            BinaryOp::Gt => Some(Value::Bool(x > y)),
+            BinaryOp::Ge => Some(Value::Bool(x >= y)),
+            _ => None,
+        }
+    }
+}
+
+/// A float result as `numeric_bin` would return it: a whole number becomes an
+/// `Int`.
+#[inline]
+fn float_result(out: f64) -> Value {
+    if (out.fract()).abs() < f64::EPSILON {
+        Value::Int(out as i64)
+    } else {
+        Value::Float(out)
+    }
 }
 
 /// A unary operator, resolved once when the body is compiled. Same reasoning as
@@ -6325,7 +6359,7 @@ fn vm_names_bound(prog: &VmProgram, ctx: &ExecContext<'_>) -> bool {
 /// the hand-over copies each mirrored value: skipping it keeps a loop that calls
 /// a builtin on a container from copying the whole container twice per call.
 fn vm_call_runs_user_code(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -> bool {
-    if ctx.rt.classes.contains_key(callee) {
+    if !ctx.rt.classes.is_empty() && ctx.rt.classes.contains_key(callee) {
         return true;
     }
     // A dotted callee — `msg.id()` — is a method on a module, an object or an
@@ -6335,6 +6369,15 @@ fn vm_call_runs_user_code(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -
     }
     if args.iter().any(|a| matches!(a, Value::Object { .. })) {
         return true;
+    }
+    // A plain local function is what a compiled loop calls: answer from the table
+    // directly, so the check costs one lookup and no `Callable` clone. Only when
+    // no module scope is active, because a module's own function shadows the
+    // caller's and `resolve_callable` checks that first.
+    if ctx.module_scope.is_empty() {
+        if let Some(c) = ctx.rt.callables.get(callee) {
+            return matches!(c, Callable::Local(_) | Callable::External { .. });
+        }
     }
     matches!(
         resolve_callable(callee, ctx),
@@ -6955,6 +6998,16 @@ fn vm_run(
                         // possibility of user code running.
                         if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
                             if let Some(v) = op.int_fast(*x, *y) {
+                                *stack.get_mut(sp).ok_or_else(|| vm_overflow())? = v;
+                                sp += 1;
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                        // Two floats: the same shortcut, with the result coercion
+                        // `numeric_bin` applies.
+                        if let (Value::Float(x), Value::Float(y)) = (&a, &b) {
+                            if let Some(v) = op.float_fast(*x, *y) {
                                 *stack.get_mut(sp).ok_or_else(|| vm_overflow())? = v;
                                 sp += 1;
                                 ip += 1;
@@ -8484,7 +8537,10 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
     // `Append` are not hidden by case-insensitive builtin lookup.
     if let Ok(callable) = resolve_callable(callee, ctx) {
         // An `async fun` call returns a future: schedule it on a background thread.
-        if ctx.rt.async_funcs.contains(callee) && matches!(callable, Callable::Local(_)) {
+        if !ctx.rt.async_funcs.is_empty()
+            && ctx.rt.async_funcs.contains(callee)
+            && matches!(callable, Callable::Local(_))
+        {
             let task_args: Vec<Value> = positional.to_vec();
             return spawn_task_builtin(callee, &task_args, ctx);
         }
@@ -9420,6 +9476,24 @@ fn invoke_callable_values(
     positional: &[Value],
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value, String> {
+    // Fast path: a plain local function, with no module scope to shadow it and no
+    // async wrapper. This is what a compiled loop calls, and it skips the chain of
+    // special-case name comparisons below. The names that have special handling
+    // are ruled out in one match rather than one comparison each.
+    if ctx.module_scope.is_empty() && ctx.rt.async_funcs.is_empty() {
+        let special = matches!(
+            callee,
+            "len" | "spawn" | "future" | "coop" | "parallel" | "run_file"
+                | "http_serve" | "interpolate"
+        ) || callee.starts_with("py.");
+        if !special {
+            if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
+                let f = Arc::clone(f);
+                return invoke_function(&f, positional, &HashMap::new(), ctx);
+            }
+        }
+    }
+
     // Object `len` special method (natural name).
     if callee == "len" && positional.len() == 1 {
         if let Some(r) = call_object_method_value(&positional[0], "len", &[], ctx) {
@@ -9509,7 +9583,10 @@ fn invoke_callable_values(
     // shadowed by case-insensitive builtin lookup.
     if let Ok(callable) = resolve_callable(callee, ctx) {
         // An `async fun` call returns a future: schedule it on a background thread.
-        if ctx.rt.async_funcs.contains(callee) && matches!(callable, Callable::Local(_)) {
+        if !ctx.rt.async_funcs.is_empty()
+            && ctx.rt.async_funcs.contains(callee)
+            && matches!(callable, Callable::Local(_))
+        {
             let task_args: Vec<Value> = positional.to_vec();
             return spawn_task_builtin(callee, &task_args, ctx);
         }
@@ -17601,8 +17678,6 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
 
     match op {
         "+" => {
-            let a_type = a.type_name();
-            let b_type = b.type_name();
             match (a, b) {
             // `wrapping_add`, like every other integer arm here (`-` already used
             // `wrapping_sub`): overflow wraps in a release build anyway, and saying
@@ -17655,7 +17730,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 x.extend(y.into_inner());
                 Ok(Value::DictShared(x))
             }
-            _ => Err(format!("Cannot add {} and {} with '+'", a_type, b_type)),
+            (a, b) => Err(format!("Cannot add {} and {} with '+'", a.type_name(), b.type_name())),
             }
         },
         "-" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
