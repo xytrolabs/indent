@@ -1434,6 +1434,35 @@ fn rainbow_text(text: &str, bg: bool) -> String {
     multicolor_text(text, &rainbow_palette(), bg)
 }
 
+/// `n` as decimal digits in a fresh `String`, without going through `Display`.
+///
+/// `string(n)` is one of the hottest builtins, and the `Display` route builds a
+/// `Formatter` and runs the generic width/fill/precision machinery for a number
+/// that can never have any of those. The digits are written into a stack buffer
+/// and copied out once, into a `String` of exactly the right size.
+#[inline]
+fn int_to_string(n: i64) -> String {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut u = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    let mut s = String::with_capacity(buf.len() - i);
+    // Only ASCII digits and '-' are ever written above.
+    s.push_str(std::str::from_utf8(&buf[i..]).unwrap_or(""));
+    s
+}
+
 /// Write `n` as decimal digits, straight into the formatter.
 ///
 /// `core::fmt`'s integer formatting routes through its generic machinery (width,
@@ -1479,44 +1508,64 @@ impl fmt::Display for Value {
             Value::Bool(v) => write!(f, "{}", if *v { "TRUE" } else { "FALSE" }),
             Value::StrShared(v) => write!(f, "{v}"),
             Value::ListShared(items) => {
-                let joined = items
-                    .iter()
-                    .map(|x| format!("{x}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "[{joined}]")
+                // One buffer, one pass. The old shape built a `String` per
+                // element, collected them into a `Vec`, then joined into a
+                // fourth allocation — five allocations to print `[1, 2, 3]`.
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                out.push('[');
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{x}");
+                }
+                out.push(']');
+                f.write_str(&out)
             }
             Value::SetShared(items) => {
-                let joined = items
-                    .iter()
-                    .map(|x| format!("{x}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "{{{joined}}}")
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                out.push('{');
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{x}");
+                }
+                out.push('}');
+                f.write_str(&out)
             }
             Value::DictShared(items) => {
+                use std::fmt::Write as _;
                 let mut keys = items.keys().cloned().collect::<Vec<_>>();
                 keys.sort();
-                let joined = keys
-                    .iter()
-                    .map(|k| {
-                        let v = items.get(k).map_or(&Value::Empty, |v| v);
-                        format!("\"{}\": {}", k, v)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "{{{joined}}}")
+                let mut out = String::new();
+                out.push('{');
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let v = items.get(k).map_or(&Value::Empty, |v| v);
+                    let _ = write!(out, "\"{}\": {}", k, v);
+                }
+                out.push('}');
+                f.write_str(&out)
             }
             Value::Object { class, fields } => {
                 // Declaration order, which is the slot order too.
-                let joined = class
-                    .field_names
-                    .iter()
-                    .zip(fields.iter())
-                    .map(|(name, value)| format!("{}: {}", name, value))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "{}({joined})", class.name)
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                out.push_str(&class.name);
+                out.push('(');
+                for (i, (name, value)) in class.field_names.iter().zip(fields.iter()).enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{}: {}", name, value);
+                }
+                out.push(')');
+                f.write_str(&out)
             }
             Value::Func(name) => write!(f, "{name}"),
             Value::Module(_) => write!(f, "<module>"),
@@ -1862,12 +1911,49 @@ fn to_i64_value(value: &Value) -> Result<i64, String> {
         Value::Int(v) => Ok(*v),
         Value::Float(v) => Ok(*v as i64),
         Value::Bool(v) => Ok(if *v { 1 } else { 0 }),
-        Value::StrShared(s) => match s.trim().parse::<i64>() {
-            Ok(v) => Ok(v),
-            Err(_) => Err(format!("Cannot convert string \"{}\" to int", s)),
-        },
+        Value::StrShared(s) => {
+            let t = s.trim();
+            // `int("12345")` is a hot builtin and the generic `FromStr` path
+            // carries sign/whitespace/overflow machinery a plain digit run does
+            // not need. Anything unusual falls back to `str::parse`.
+            if let Some(v) = parse_i64_fast(t) {
+                Ok(v)
+            } else {
+                match t.parse::<i64>() {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err(format!("Cannot convert string \"{}\" to int", s)),
+                }
+            }
+        }
         _ => Err(format!("Cannot convert {} to int", value.type_name())),
     }
+}
+
+/// Parse a decimal integer from ASCII digits, without the generic `FromStr`
+/// machinery. Returns `None` for anything else (a leading `+`, overflow, a
+/// non-digit), and the caller falls back to `str::parse`.
+#[inline]
+fn parse_i64_fast(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+    }
+    Some(if neg { -acc } else { acc })
 }
 
 fn to_f64_value(value: &Value) -> Result<f64, String> {
@@ -3571,11 +3657,22 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
             if let Some(r) = call_object_method_value(&v, "to_string", &[], ctx) {
                 v = r?;
             }
-            let interpolated = match v {
-                Value::StrShared(ref s) => Value::Str(interpolate_string(s, ctx)),
-                _ => v,
+            // Only pay for interpolation when the text can actually hold a
+            // placeholder. `interpolate_string` copies the string even when there
+            // is nothing to substitute, and every `say "literal"` went through it.
+            let needs_interp = match &v {
+                Value::StrShared(s) => s
+                    .as_bytes()
+                    .iter()
+                    .any(|b| *b == b'%' || *b == b'$' || *b == b'{'),
+                _ => false,
             };
-            println!("{interpolated}");
+            if needs_interp {
+                if let Value::StrShared(s) = &v {
+                    v = Value::Str(interpolate_string(s, ctx));
+                }
+            }
+            println!("{v}");
             Ok(Control::None)
         }
         Stmt::DefVar {
@@ -4965,9 +5062,9 @@ fn vm_compile_expr(e: &Expr, prog: &mut VmProgram) -> bool {
             // literal without one is a constant, and one with one needs the
             // runtime to read the variables it names.
             if v.contains('%') {
-                prog.instrs.push(VmInstr::Interpolate(v.clone()));
+                prog.instrs.push(VmInstr::Interpolate(v.to_string()));
             } else {
-                prog.instrs.push(VmInstr::Const(Value::Str(v.clone())));
+                prog.instrs.push(VmInstr::Const(Value::StrShared(v.clone())));
             }
         }
         Expr::Var(names) if names.len() == 1 => match vm_slot_target(e, prog) {
@@ -6918,7 +7015,7 @@ fn vm_run(
                     VmInstr::MakeDict(n) => {
                         let n = *n as usize;
                         sp = sp.checked_sub(2 * n).ok_or_else(vm_underflow)?;
-                        let mut out = SmallDict::new();
+                        let mut out = SmallDict::with_capacity(n);
                         for pair in 0..n {
                             let key = stack[sp + pair * 2].clone();
                             let value = stack[sp + pair * 2 + 1].clone();
@@ -8788,9 +8885,9 @@ fn invoke_method_on_value(
                 Value::Int(i) => Expr::Int(*i),
                 Value::Float(f) => Expr::Float(*f),
                 Value::Bool(b) => Expr::Bool(*b),
-                Value::StrShared(s) => Expr::Str(s.to_string()),
+                Value::StrShared(s) => Expr::Str(s.clone()),
                 Value::Empty => Expr::Empty,
-                _ => Expr::Str(v.to_string()),
+                _ => Expr::Str(v.to_string().into()),
             }).collect();
             let mut temp_rt = Runtime::bare_sharing(PathBuf::from("."), ctx.rt);
             for (slot, name) in class.field_names.iter().enumerate() {
@@ -8998,9 +9095,9 @@ fn invoke_callable_value(
                 Value::Int(i) => Expr::Int(*i),
                 Value::Float(f) => Expr::Float(*f),
                 Value::Bool(b) => Expr::Bool(*b),
-                Value::StrShared(s) => Expr::Str(s.to_string()),
+                Value::StrShared(s) => Expr::Str(s.clone()),
                 Value::Empty => Expr::Empty,
-                _ => Expr::Str(v.to_string()),
+                _ => Expr::Str(v.to_string().into()),
             }).collect();
             invoke_callable_expr(name, &exprs, ctx)
         }
@@ -11380,7 +11477,16 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             if positional.len() != 1 {
                 return Some(Err("string expects exactly 1 argument".to_string()));
             }
-            Some(Ok(Value::Str(positional[0].to_string())))
+            // The common cases skip the `Display` machinery: an int goes straight
+            // into a stack buffer, a string is a refcount bump.
+            let out = match &positional[0] {
+                Value::Int(n) => Value::Str(int_to_string(*n)),
+                Value::StrShared(s) => Value::StrShared(s.clone()),
+                Value::Bool(b) => Value::Str(if *b { "TRUE" } else { "FALSE" }.to_string()),
+                Value::Empty => Value::Str("empty".to_string()),
+                other => Value::Str(other.to_string()),
+            };
+            Some(Ok(out))
         }
         "abs" => {
             if positional.len() != 1 {
@@ -16488,7 +16594,10 @@ enum Expr {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Str(String),
+    /// A string literal, already shared. Evaluating one used to allocate a fresh
+    /// `String` and then a fresh `Arc` on every pass, so `"hi " + name` in a loop
+    /// paid two allocations for the literal alone. Now it is a refcount bump.
+    Str(SharedStr),
     Empty,
     Var(Vec<String>),
     List(Vec<Expr>),
@@ -16670,7 +16779,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             if v.contains('%') {
                 Ok(Value::Str(interpolate_string(v, ctx)))
             } else {
-                Ok(Value::Str(v.clone()))
+                Ok(Value::StrShared(v.clone()))
             }
         }
         Expr::Empty => Ok(Value::Empty),
@@ -16682,7 +16791,10 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             Ok(Value::List(out))
         }
         Expr::Dict(items) => {
-            let mut out = HashMap::new();
+            // Built straight into the representation it will be stored in, with
+            // the final size known: the old path built a `HashMap` (allocating a
+            // table) and then converted it to a `SmallDict` (allocating again).
+            let mut out = SmallDict::with_capacity(items.len());
             for (k_expr, v_expr) in items {
                 let k_val = eval_ast(k_expr, ctx)?;
                 let key = match k_val {
@@ -16692,7 +16804,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
                 let value = eval_ast(v_expr, ctx)?;
                 out.insert(key, value);
             }
-            Ok(Value::Dict(out.into()))
+            Ok(Value::Dict(out))
         }
         Expr::Var(parts) => resolve_var_chain(parts, ctx),
         Expr::Index { target, index } => {
@@ -17500,8 +17612,28 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
             (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x + y)),
             (Value::Int(x), Value::Float(y)) => Ok(Value::Float(x as f64 + y)),
             (Value::Float(x), Value::Int(y)) => Ok(Value::Float(x + y as f64)),
-            (Value::StrShared(x), y) => Ok(Value::Str(format!("{}{}", x, y))),
-            (x, Value::StrShared(y)) => Ok(Value::Str(format!("{}{}", x, y))),
+            (Value::StrShared(x), Value::StrShared(y)) => {
+                // Both sides are strings, so the result length is known: one
+                // allocation of exactly the right size, no `format!` machinery.
+                let mut s = String::with_capacity(x.len() + y.len());
+                s.push_str(&x);
+                s.push_str(&y);
+                Ok(Value::Str(s))
+            }
+            (Value::StrShared(x), y) => {
+                let mut s = String::with_capacity(x.len() + 8);
+                s.push_str(&x);
+                use std::fmt::Write as _;
+                let _ = write!(s, "{}", y);
+                Ok(Value::Str(s))
+            }
+            (x, Value::StrShared(y)) => {
+                let mut s = String::with_capacity(y.len() + 8);
+                use std::fmt::Write as _;
+                let _ = write!(s, "{}", x);
+                s.push_str(&y);
+                Ok(Value::Str(s))
+            }
             (Value::ListShared(mut x), Value::ListShared(y)) => {
                 // `extend` grows the left operand, so a shared buffer copies here —
                 // which is what `+` on two lists has to do: it must not change the
@@ -18420,7 +18552,7 @@ impl ExprParser {
                         .map_err(|_| format!("Invalid integer literal '{}'", n))
                 }
             }
-            Token::String(s) => Ok(Expr::Str(s)),
+            Token::String(s) => Ok(Expr::Str(s.into())),
             Token::Ident(name) => {
                 if name == "fn" {
                     // Lambda: fn(param1, param2): expression  or  fn param: expression
@@ -19284,19 +19416,26 @@ impl Parser {
             return self.parse_if_chain(line);
         }
 
-        // Indent-2: match subject:
-        if text.starts_with("match ") && text.ends_with(':') {
+        // Indent-2: match subject:  (the colon is optional, like `if`)
+        if text.starts_with("match ") {
+            let subject = text[6..].trim_end_matches(':').trim();
             let line2 = SourceLine {
                 line_no: line.line_no,
                 indent: line.indent,
-                text: format!("Match {}", &text[6..]),
+                text: format!("Match {}:", subject),
             };
             return self.parse_match_chain(line2);
         }
 
         // Backward compat: Match subject:
-        if text.starts_with("Match ") && text.ends_with(':') {
-            return self.parse_match_chain(line);
+        if text.starts_with("Match ") {
+            let subject = text[6..].trim_end_matches(':').trim();
+            let line2 = SourceLine {
+                line_no: line.line_no,
+                indent: line.indent,
+                text: format!("Match {}:", subject),
+            };
+            return self.parse_match_chain(line2);
         }
 
         // Indent-2: do:
@@ -19371,13 +19510,15 @@ impl Parser {
         }
 
         // Indent-2: for x in list:  (alias for repeat for x in list)
+        // `for` is a full alias for `repeat`: `for 3` counts, `for x in xs`
+        // iterates. It used to synthesise `repeat for 3`, which only knew how to
+        // iterate and rejected a count.
         if text.starts_with("for ") {
             let for_rest = &text[4..]; // strip "for "
-            // Build a synthetic "repeat for ..." line and parse it
             let synth_line = SourceLine {
                 line_no: line.line_no,
                 indent: line.indent,
-                text: format!("repeat for {}", for_rest),
+                text: format!("repeat {}", for_rest),
             };
             return self.parse_repeat(synth_line);
         }
@@ -19649,7 +19790,16 @@ impl Parser {
                 branches.push((Some(c), b));
                 continue;
             }
-            if next.text == "otherwise:" {
+            // `else if cond:` — the same branch, spelled plainly.
+            if next.text.starts_with("else if ") && next.text.ends_with(':') {
+                let line = self.consume()?;
+                let head = line.text.strip_prefix("else if ").unwrap_or("");
+                let (c, inline) = Self::split_then(head.trim_end_matches(':'));
+                let b = self.if_body(&line, inline)?;
+                branches.push((Some(c), b));
+                continue;
+            }
+            if next.text == "otherwise:" || next.text == "else:" {
                 let line = self.consume()?;
                 let b = self.parse_nested_block(line.indent)?;
                 branches.push((None, b));
@@ -19685,7 +19835,8 @@ impl Parser {
             // else if alias
             if next.text.starts_with("else if ") {
                 let line = self.consume()?;
-                let (c, inline) = Self::split_then(&line.text[8..]);
+                let head = line.text.strip_prefix("else if ").unwrap_or("");
+                let (c, inline) = Self::split_then(head);
                 let b = self.if_body(&line, inline)?;
                 branches.push((Some(c), b));
                 continue;
@@ -19698,7 +19849,11 @@ impl Parser {
                 branches.push((Some(c), b));
                 continue;
             }
-            if next.text == "otherwise" || next.text == "otherwise:" {
+            if next.text == "otherwise"
+                || next.text == "otherwise:"
+                || next.text == "else"
+                || next.text == "else:"
+            {
                 let line = self.consume()?;
                 let b = self.parse_nested_block(line.indent)?;
                 branches.push((None, b));
@@ -19820,10 +19975,10 @@ impl Parser {
                 ));
             }
 
-            // Indent-2: case expr: or case expr (no colon for Indent-2 style)
-            if (next.text.starts_with("case ") || next.text.starts_with("Case ")) && next.text.ends_with(':') {
+            // Indent-2: case expr: or case expr (the colon is optional)
+            if next.text.starts_with("case ") || next.text.starts_with("Case ") {
                 let line = self.consume()?;
-                let case_expr = line.text[4..line.text.len() - 1].trim().to_string();
+                let case_expr = line.text[4..].trim_end_matches(':').trim().to_string();
                 if case_expr.is_empty() {
                     return Err(format!("case expression missing at line {}", line.line_no));
                 }
@@ -19833,7 +19988,12 @@ impl Parser {
             }
 
             // Indent-2: otherwise (lowercase, no colon) or otherwise:
-            if next.text == "otherwise" || next.text == "otherwise:" || next.text == "Otherwise:" {
+            if next.text == "otherwise"
+                || next.text == "otherwise:"
+                || next.text == "Otherwise:"
+                || next.text == "else"
+                || next.text == "else:"
+            {
                 let line = self.consume()?;
                 otherwise_body = Some(self.parse_nested_block(line.indent)?);
                 break;
@@ -20451,27 +20611,47 @@ fn contains_expr_operators(s: &str) -> bool {
     // not a function call. Operators nested inside ( ) [ ] { } are part of a
     // single parenthesized argument (e.g. foo "a" ("b" + x)) and do NOT make
     // the whole line an expression.
+    //
+    // Word operators count too. `if a and b` used to be rewritten to `a(and b)`
+    // because only symbol operators were recognised, so the space-call heuristic
+    // guessed wrong and the runtime reported `Unknown identifier 'and'`. A word
+    // is only an operator when it stands alone: `in_list` is an identifier.
     let bytes = s.as_bytes();
     let mut in_str = false;
     let mut str_char = '\0';
     let mut escape = false;
     let mut depth = 0i32;
-    for &b in bytes {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         let c = b as char;
-        if escape { escape = false; continue; }
-        if c == '\\' { escape = true; continue; }
+        if escape { escape = false; i += 1; continue; }
+        if c == '\\' { escape = true; i += 1; continue; }
         if in_str {
             if c == str_char { in_str = false; }
+            i += 1;
             continue;
         }
-        if c == '"' || c == '\'' { in_str = true; str_char = c; continue; }
-        if c == '(' || c == '[' || c == '{' { depth += 1; continue; }
-        if c == ')' || c == ']' || c == '}' { depth -= 1; continue; }
-        if depth > 0 { continue; }
+        if c == '"' || c == '\'' { in_str = true; str_char = c; i += 1; continue; }
+        if c == '(' || c == '[' || c == '{' { depth += 1; i += 1; continue; }
+        if c == ')' || c == ']' || c == '}' { depth -= 1; i += 1; continue; }
+        if depth > 0 { i += 1; continue; }
         // Expression operators outside strings and brackets
         if matches!(c, '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!') {
             return true;
         }
+        // Word operators: `and`, `or`, `not`, `in`, `is` as whole words.
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if matches!(&s[start..i], "and" | "or" | "not" | "in" | "is") {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
     }
     false
 }

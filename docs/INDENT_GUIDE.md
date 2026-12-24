@@ -724,28 +724,39 @@ is_generator(g)          #! → TRUE
 
 ## 10. Control flow
 
-### `if` / `or` / `otherwise`
+### `if` / `else if` / `otherwise`
 
 ```indent
 if score >= 90
     say "A"
-or score >= 80            #! else-if (the keyword is 'or', NOT 'elif')
+else if score >= 80      #! else-if
     say "B"
-otherwise                 #! else
+otherwise                #! else (the Indent-native word)
     say "F"
 ```
 
+`else` is accepted as a block keyword too, so `if … else …` reads the way most
+people expect. `otherwise` remains the canonical spelling.
+
+`or` is a **boolean operator**, not a branch keyword: `if a or b` and
+`if a and b` work with plain variables, not just comparisons. Use `else if` (or
+`or` on its own line, the older form) for a second branch.
+
 ### `match` / `case`
 
+The colon is optional, exactly as it is on `if`:
+
 ```indent
-match day:
-    case "mon":
+match day
+    case "mon"
         say "Monday"
-    case "fri":
+    case "fri"
         say "TGIF!"
-    otherwise:
+    otherwise
         say "Another day"
 ```
+
+The colon form (`match day:` / `case "mon":` / `otherwise:`) still works.
 
 ### Ternary expressions
 
@@ -784,6 +795,8 @@ Indent offers several loop shapes for clarity and intent.
 
 ```indent
 repeat 5
+    say "tick"
+for 5                     #! 'for' is a full alias of 'repeat'
     say "tick"
 ```
 
@@ -847,9 +860,8 @@ Operator precedence and expression notes:
 - Arithmetic: `* / %` bind tighter than `+ -`.
 - Comparison/equality are non-associative except for chained comparisons
   (`0 < x < 10`).
-- Boolean: use `and` and `not` (word forms). `or` is **not** a boolean operator —
-  it starts the next branch of an `if` chain (`if … or cond … otherwise`).
-  `&&`, `||`, and `!` are not supported; negate with `not`, combine with `and`.
+- Boolean: use `and`, `or` and `not` (word forms). `&&`, `||`, and `!` are not
+  supported; negate with `not`, combine with `and` / `or`.
 
 ---
 

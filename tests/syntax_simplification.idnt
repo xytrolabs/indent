@@ -1,0 +1,144 @@
+#! syntax_simplification.idnt — the v2.5 syntax clean-up.
+#!
+#! Three things were wrong with the surface, and all three were subtraction:
+#!
+#! 1. `if a or b` and `if a and b` failed with `Unknown identifier 'or'`. The
+#!    space-call heuristic rewrote `a or b` into `a(or b)` because it only knew
+#!    symbol operators, so a word operator looked like a function argument.
+#!    `if x > 3 and x < 10` worked only because the `>` tripped the check.
+#! 2. `else` worked in a ternary but not as a block keyword, so the language had
+#!    two words for one idea and only one of them worked where you wanted it.
+#! 3. `for` was half an alias: `for x in xs` iterated, `for 3` was a type error,
+#!    because it synthesised `repeat for 3` (the iterate-only form).
+#!
+#! `match` / `case` also take an optional colon now, like `if` does.
+#!
+#! Everything below runs in both engines.
+
+fun assert cond label
+    if not cond
+        say "FAIL: " + label
+        process_exit 1
+    say "  ok: " + label
+
+#! ---- word operators with bare identifiers ----
+var yes = true
+var no = false
+
+if yes or no
+    assert true "if a or b (bare identifiers)"
+otherwise
+    assert false "if a or b should have taken the branch"
+
+if yes and no
+    assert false "if a and b should not have taken the branch"
+otherwise
+    assert true "if a and b (bare identifiers)"
+
+var combined = yes or no
+assert (combined == true) "a or b as a value"
+
+var both = yes and no
+assert (both == false) "a and b as a value"
+
+if not no
+    assert true "not with a bare identifier"
+
+#! ---- `else` as a block keyword ----
+var picked = "none"
+if no
+    picked = "then"
+else
+    picked = "else"
+assert (picked == "else") "else block"
+
+var picked2 = "none"
+if yes
+    picked2 = "then"
+else
+    picked2 = "else"
+assert (picked2 == "then") "else block, branch taken"
+
+#! `else if` still chains, and `otherwise` still works.
+var chain = "none"
+if no
+    chain = "one"
+else if yes
+    chain = "two"
+else
+    chain = "three"
+assert (chain == "two") "else if chain with else"
+
+var chain2 = "none"
+if no
+    chain2 = "one"
+otherwise
+    chain2 = "otherwise"
+assert (chain2 == "otherwise") "otherwise still works"
+
+#! ---- `for` is a full alias for `repeat` ----
+var ticks = 0
+for 3
+    ticks += 1
+assert (ticks == 3) "for N counts"
+
+var items = 0
+for i in range(4)
+    items += 1
+assert (items == 4) "for x in range"
+
+var total = 0
+for n in [1, 2, 3]
+    total += n
+assert (total == 6) "for x in list"
+
+#! ---- `match` / `case` with and without colons ----
+var day = 2
+var label = "none"
+match day
+    case 1
+        label = "one"
+    case 2
+        label = "two"
+    else
+        label = "other"
+assert (label == "two") "match/case without colons"
+
+var label2 = "none"
+match day:
+    case 1:
+        label2 = "one"
+    case 2:
+        label2 = "two"
+    otherwise:
+        label2 = "other"
+assert (label2 == "two") "match/case with colons still works"
+
+var label3 = "none"
+match 99
+    case 1
+        label3 = "one"
+    else
+        label3 = "other"
+assert (label3 == "other") "match else branch"
+
+#! ---- the space-call heuristic still calls functions ----
+fun double x
+    give x * 2
+
+var d = double 21
+assert (d == 42) "space-separated call still works"
+
+fun add a b
+    give a + b
+
+var s = add 2 3
+assert (s == 5) "space-separated call with two args"
+
+#! A word that merely starts with an operator word is an identifier, not an operator.
+var in_list = 7
+var is_ready = 8
+var not_done = 9
+assert (in_list + is_ready + not_done == 24) "identifiers starting with operator words"
+
+say "syntax_simplification: all checks passed"
