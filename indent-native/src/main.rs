@@ -706,6 +706,11 @@ struct FunctionDef {
     /// small, tree-walked function — the common case — can skip publishing entirely
     /// when the set is empty, which is what a body reading only its parameters is.
     externals: OnceLock<Option<Arc<Vec<String>>>>,
+    /// Whether the body can observe the positional aliases (`argument`,
+    /// `argument2`, …). Computed once from the body's debug form: a body that
+    /// neither names them nor calls anything cannot read them, so the per-call
+    /// binding of `frame.args` is skipped.
+    uses_args: OnceLock<bool>,
 }
 
 // ---- Classes (OOP) ----
@@ -3725,6 +3730,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             is_generator: stmts_contain_yield(body),
                             compiled: OnceLock::new(),
                             externals: OnceLock::new(),
+                            uses_args: OnceLock::new(),
                         }),
                     );
                 }
@@ -3887,7 +3893,8 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                 body: body.clone(),
                 is_generator: *is_generator,
                 compiled: OnceLock::new(),
-                            externals: OnceLock::new(),
+                externals: OnceLock::new(),
+                uses_args: OnceLock::new(),
             });
             Arc::make_mut(&mut ctx.rt.funcs).insert(name.clone(), f.clone());
             Arc::make_mut(&mut ctx.rt.callables).insert(name.clone(), Callable::Local(f));
@@ -6358,17 +6365,44 @@ fn vm_names_bound(prog: &VmProgram, ctx: &ExecContext<'_>) -> bool {
 /// name a frame variable, so it needs no hand-over at all. That matters because
 /// the hand-over copies each mirrored value: skipping it keeps a loop that calls
 /// a builtin on a container from copying the whole container twice per call.
-fn vm_call_runs_user_code(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -> bool {
+/// What a call to `callee` resolves to, as far as the VM's frame hand-over cares.
+enum VmCallTarget {
+    /// A plain local function: call it directly, with no second name lookup.
+    Local(Arc<FunctionDef>),
+    /// Something that may run Indent code against these frames.
+    UserCode,
+    /// A builtin or a variable: no hand-over needed.
+    Plain,
+}
+
+/// Names that `invoke_callable_values` handles before it looks a callable up.
+fn vm_call_is_special(callee: &str) -> bool {
+    matches!(
+        callee,
+        "len" | "spawn" | "future" | "coop" | "parallel" | "run_file"
+            | "http_serve" | "interpolate"
+    ) || callee.starts_with("py.")
+}
+
+/// Resolve a call once, for the VM's call instruction.
+///
+/// The instruction used to ask `vm_call_runs_user_code` (one name lookup) and then
+/// `invoke_callable_values` (a second lookup, plus a chain of special-name
+/// comparisons). Returning the `FunctionDef` here means the call goes straight to
+/// `invoke_function`, and the callee's cached read set is available without another
+/// lookup — which is what lets a call to `give a + b` skip the frame hand-over
+/// entirely.
+fn vm_call_target(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -> VmCallTarget {
     if !ctx.rt.classes.is_empty() && ctx.rt.classes.contains_key(callee) {
-        return true;
+        return VmCallTarget::UserCode;
     }
     // A dotted callee — `msg.id()` — is a method on a module, an object or an
     // instance, so it runs Indent code however it resolves.
     if callee.contains('.') {
-        return true;
+        return VmCallTarget::UserCode;
     }
     if args.iter().any(|a| matches!(a, Value::Object { .. })) {
-        return true;
+        return VmCallTarget::UserCode;
     }
     // A plain local function is what a compiled loop calls: answer from the table
     // directly, so the check costs one lookup and no `Callable` clone. Only when
@@ -6376,13 +6410,30 @@ fn vm_call_runs_user_code(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -
     // caller's and `resolve_callable` checks that first.
     if ctx.module_scope.is_empty() {
         if let Some(c) = ctx.rt.callables.get(callee) {
-            return matches!(c, Callable::Local(_) | Callable::External { .. });
+            return match c {
+                Callable::Local(f) => {
+                    if vm_call_is_special(callee)
+                        || (!ctx.rt.async_funcs.is_empty()
+                            && ctx.rt.async_funcs.contains(callee))
+                    {
+                        VmCallTarget::UserCode
+                    } else {
+                        VmCallTarget::Local(Arc::clone(f))
+                    }
+                }
+                Callable::External { .. } => VmCallTarget::UserCode,
+                Callable::Builtin(_) => VmCallTarget::Plain,
+            };
         }
     }
-    matches!(
-        resolve_callable(callee, ctx),
-        Ok(Callable::Local(_)) | Ok(Callable::External { .. })
-    )
+    match resolve_callable(callee, ctx) {
+        Ok(Callable::Local(_)) | Ok(Callable::External { .. }) => VmCallTarget::UserCode,
+        _ => VmCallTarget::Plain,
+    }
+}
+
+fn vm_call_runs_user_code(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -> bool {
+    !matches!(vm_call_target(callee, args, ctx), VmCallTarget::Plain)
 }
 
 /// `name is name + <rhs>` against `values[idx]`, in place where the tree-walker
@@ -6488,6 +6539,34 @@ fn vm_flush_named(prog: &VmProgram, values: &mut [Value], ctx: &mut ExecContext<
     }
 }
 
+/// Read back only the slots whose names appear in `names` — the counterpart of
+/// `vm_flush_named`.
+///
+/// A slot that was never published still holds its own value, so pulling it would
+/// replace it with whatever the frame happened to hold. That is not hypothetical:
+/// a global the loop reads but the callee never touches is in the frame with its
+/// value from before the loop, and pulling it reset the slot to that.
+fn vm_pull_named(
+    prog: &VmProgram,
+    values: &mut [Value],
+    ctx: &mut ExecContext<'_>,
+    names: &[String],
+) {
+    if names.is_empty() {
+        return;
+    }
+    for (i, name) in prog.slots.iter().enumerate() {
+        if name.is_empty() || prog.is_counter(i) || !names.iter().any(|n| n == name) {
+            continue;
+        }
+        if positional_alias_index(name).is_some() {
+            values[i] = ctx.get_var(name).unwrap_or(Value::Empty);
+        } else if let Some(value) = ctx.swap_var(name) {
+            values[i] = value;
+        }
+    }
+}
+
 /// Words that come from `Debug` scaffolding rather than from the program.
 const BODY_DUMP_NOISE: &[&str] = &[
     "Assign", "Say", "Give", "IfChain", "Repeat", "Count", "While", "Until", "ForEach",
@@ -6496,6 +6575,19 @@ const BODY_DUMP_NOISE: &[&str] = &[
     "callee", "args", "items", "ty", "field", "target", "op", "rhs", "lhs", "None",
     "Some", "true", "false", "Empty", "Int", "Float", "Str", "Bool",
 ];
+
+/// Whether a body can observe the positional aliases (`argument`, `argument2`, …).
+///
+/// A body that neither names them nor calls anything cannot read them, so the
+/// per-call binding of `frame.args` is skipped. Over-approximates: a string literal
+/// containing `Call` or `argument` makes it answer `true`, which only costs the
+/// binding it would have done anyway.
+fn function_uses_args(f: &FunctionDef) -> bool {
+    *f.uses_args.get_or_init(|| {
+        let dump = format!("{:?}", f.body);
+        dump.contains("argument") || dump.contains("Call") || dump.contains("BareExpr")
+    })
+}
 
 /// The names a body might read from the frames above it, over-approximated.
 ///
@@ -7299,38 +7391,67 @@ fn vm_run(
                         // at them, and read its writes back afterwards — including
                         // when it fails, so the write-back below cannot put a value
                         // the callee replaced back into the frame.
-                        let user_code = vm_call_runs_user_code(callee, args, ctx);
+                        let target = vm_call_target(callee, args, ctx);
+                        let user_code = !matches!(target, VmCallTarget::Plain);
+                        // The names published before the call, when the set is known.
+                        // `None` means everything was published, so everything is read
+                        // back; `Some` means only those names were, and only those may
+                        // be read back.
+                        let mut published: Option<Arc<Vec<String>>> = None;
                         if user_code {
-                            // Publish what the callee can read, not everything: a
-                            // compiled, read-only body needs nothing published, which
-                            // removes the whole per-slot hand-over from the common
-                            // call. Anything we cannot summarise still gets it all.
-                            // Asking what the callee reads costs a name lookup and two
-                            // map probes (~15 ns); publishing costs a few ns per slot.
-                            // So the question is only worth asking when the loop has
-                            // enough variables for the answer to pay for it — below
-                            // that, publish everything as before.
-                            const SUMMARY_WORTH_SLOTS: usize = 8;
-                            let names = if prog.slots.len() >= SUMMARY_WORTH_SLOTS {
-                                // Cloned out because the borrow ends before the publish,
-                                // which needs `ctx` mutably. An empty set — a body that
-                                // reads only its parameters — clones into nothing.
-                                vm_call_publish_set(callee, ctx)
-                            } else {
-                                None
+                            // A local function's read set is already computed and
+                            // cached, so the publish is exact and usually empty —
+                            // `give a + b` reads nothing from the caller, and the
+                            // whole per-slot hand-over disappears.
+                            let exact = match &target {
+                                VmCallTarget::Local(f) => function_externals(f),
+                                _ => None,
                             };
-                            match names {
-                                Some(names) => vm_flush_named(prog, &mut values, ctx, &names),
-                                None => vm_flush_slots(prog, &mut values, ctx),
+                            match exact {
+                                Some(names) => {
+                                    vm_flush_named(prog, &mut values, ctx, &names);
+                                    published = Some(names);
+                                }
+                                None => {
+                                    // Publish what the callee can read, not everything:
+                                    // a compiled, read-only body needs nothing
+                                    // published. Anything we cannot summarise still
+                                    // gets it all. Asking what the callee reads costs
+                                    // a name lookup and two map probes (~15 ns);
+                                    // publishing costs a few ns per slot. So the
+                                    // question is only worth asking when the loop has
+                                    // enough variables for the answer to pay for it.
+                                    const SUMMARY_WORTH_SLOTS: usize = 8;
+                                    let names = if prog.slots.len() >= SUMMARY_WORTH_SLOTS {
+                                        vm_call_publish_set(callee, ctx)
+                                    } else {
+                                        None
+                                    };
+                                    match names {
+                                        Some(names) => {
+                                            vm_flush_named(prog, &mut values, ctx, &names);
+                                            published = Some(Arc::new(names));
+                                        }
+                                        None => vm_flush_slots(prog, &mut values, ctx),
+                                    }
+                                }
                             }
                         }
                         let writes_before = ctx.frame_writes;
-                        let result = invoke_callable_values(callee, args, ctx);
+                        let result = match target {
+                            VmCallTarget::Local(f) => {
+                                invoke_function(&f, args, &HashMap::new(), ctx)
+                            }
+                            _ => invoke_callable_values(callee, args, ctx),
+                        };
                         // Read the loop's variables back only if the call wrote one of
                         // them. `give a + b` writes nothing, and the read-back was half
                         // of what a call inside a compiled loop cost.
                         if user_code && ctx.frame_writes != writes_before {
-                            vm_pull_slots(prog, &mut values, ctx);
+                            match &published {
+                                Some(names) => vm_pull_named(prog, &mut values, ctx, names),
+                                None => vm_pull_slots(prog, &mut values, ctx),
+                            }
                         }
                         let v = result?;
                         *stack.get_mut(sp).ok_or_else(|| vm_overflow())? = v;
@@ -9365,11 +9486,16 @@ fn invoke_function(
     // are resolved from this list on demand (see `get_var`), which avoids a
     // String allocation and a map insert per argument per call. The list comes
     // from the recycled frame, so this normally allocates nothing.
-    if let Some(frame) = ctx.frames.last_mut() {
-        frame.args.clear();
-        frame
-            .args
-            .extend(positional.iter().cloned());
+    //
+    // Skipped when the body can neither name the aliases nor call anything that
+    // could: the binding is a clone per argument, and `give a + b` never reads it.
+    if function_uses_args(f) {
+        if let Some(frame) = ctx.frames.last_mut() {
+            frame.args.clear();
+            frame
+                .args
+                .extend(positional.iter().cloned());
+        }
     }
 
     for (k, v) in named {
