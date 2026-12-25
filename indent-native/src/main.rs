@@ -8626,6 +8626,14 @@ fn find_module_file(current_dir: &Path, module_name: &str) -> Option<PathBuf> {
 }
 
 fn exec_call(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) -> Result<Value, String> {
+    // A call whose arguments are all positional expressions needs no argument
+    // frame: an expression cannot declare a variable, and a callee pushes its own
+    // frame. The frame is only there for `DefVar` arguments and named arguments,
+    // which can bind names in the argument scope. Skipping it removes a
+    // push/pop pair from every ordinary call.
+    if args.iter().all(|a| matches!(a, ArgItem::Positional(_))) {
+        return exec_call_inner(callee, args, ctx);
+    }
     // Always evaluate the call in a fresh argument scope, and ALWAYS pop it —
     // even on error — so failed calls (e.g. a variable name parsed as a
     // zero-arg call) cannot leak frames or corrupt variable scoping.
@@ -8665,13 +8673,16 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
         if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
             if args.iter().all(|a| matches!(a, ArgItem::Positional(_))) {
                 let f = Arc::clone(f);
-                let mut positional: Vec<Value> = Vec::with_capacity(args.len());
+                // Recycled buffer: this is one allocation per call otherwise.
+                let mut positional = ctx.take_args(args.len());
                 for a in args {
                     if let ArgItem::Positional(expr) = a {
                         positional.push(eval_expr(expr, ctx)?);
                     }
                 }
-                return invoke_function(&f, &positional, &HashMap::new(), ctx);
+                let out = invoke_function(&f, &positional, &HashMap::new(), ctx);
+                ctx.give_args(positional);
+                return out;
             }
         }
     }
