@@ -6118,7 +6118,9 @@ fn vm_compile_function(
     // statement dispatches. Removing the per-call binding walk and pooling the slot
     // buffer did not close that gap, and neither did the later call-path work: with
     // the gate removed again, `call_2arg` measured 0.21 us against 0.11 us walked.
-    // So the gate stays and the crossover is a loop.
+    // Re-measured after the enum and flag work: compiling every body is still slower
+    // (0.094 us vs 0.058 us for a 0-arg call, 0.174 vs 0.132 for 2-arg), so the gate
+    // stays and the crossover is a loop.
     if !stmts_contain_loop(body) {
         return None;
     }
