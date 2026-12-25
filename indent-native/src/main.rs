@@ -16920,16 +16920,24 @@ enum Expr {
 // Preprocess an expression string: convert space-separated function calls
 // like "len text" into parenthesized form "len(text)" so they work in
 // all expression contexts (say, if, is-assign, etc.).
-fn preprocess_expr_calls(expr: &str) -> String {
+//
+// Returns `Cow::Borrowed` when nothing needs rewriting, which is the common case:
+// this runs for every expression the parse cache misses on, and the old version
+// allocated a fresh `String` for every one of them.
+fn preprocess_expr_calls(expr: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     // Only convert if no parentheses are already present (avoid double-processing)
     if expr.contains('(') || expr.contains(')') {
-        return expr.to_string();
+        return Cow::Borrowed(expr);
     }
     // Handle a leading `not ` so `not fn args...` (e.g. `not has_key d k`)
     // parses correctly — previously the leftover args caused a syntax error.
     if let Some(rest) = expr.strip_prefix("not ") {
         let inner = preprocess_expr_calls(rest.trim());
-        return format!("not {}", inner);
+        match inner {
+            Cow::Borrowed(s) => return Cow::Owned(format!("not {s}")),
+            Cow::Owned(s) => return Cow::Owned(format!("not {s}")),
+        }
     }
     // Check if it looks like a simple space-separated call: callee arg1 arg2 ...
     if let Some((callee, args_text)) = expr.split_once(' ') {
@@ -16938,18 +16946,33 @@ fn preprocess_expr_calls(expr: &str) -> String {
             && !args_text.is_empty()
             && !contains_expr_operators(args_text)
         {
-            let args: Vec<String> = parse_inline_args(args_text)
-                .into_iter()
-                .map(|a| match a {
-                    ArgItem::Positional(e) => e,
-                    ArgItem::Named { name, expr: e } => format!("{name}={e}"),
-                    ArgItem::DefVar(_) => String::new(),
-                })
-                .collect();
-            return format!("{}({})", callee, args.join(", "));
+            // One buffer, sized for the result: `callee(` + args + `)`. The old
+            // shape built a `String` per argument, collected them into a `Vec`,
+            // then joined into a third allocation.
+            let mut out = String::with_capacity(expr.len() + 2);
+            out.push_str(callee);
+            out.push('(');
+            let mut first = true;
+            for a in parse_inline_args(args_text) {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                match a {
+                    ArgItem::Positional(e) => out.push_str(&e),
+                    ArgItem::Named { name, expr: e } => {
+                        out.push_str(&name);
+                        out.push('=');
+                        out.push_str(&e);
+                    }
+                    ArgItem::DefVar(_) => {}
+                }
+            }
+            out.push(')');
+            return Cow::Owned(out);
         }
     }
-    expr.to_string()
+    Cow::Borrowed(expr)
 }
 
 /// Preprocess (space-call → parenthesized call) + lex + parse an expression
