@@ -2765,7 +2765,15 @@ fn bind_local(vars: &mut Vec<(String, Value)>, used: &mut usize, name: &str, val
 
 /// `argument` → 0, `argument2` → 1, `argument3` → 2 … (the aliases the runtime
 /// has always bound). Returns `None` for any other name.
+///
+/// Runs on every variable read, so the length check comes first: `argument` is
+/// eight bytes and `argument2` nine, and a name shorter than that cannot be an
+/// alias. Without it every read paid a `strip_prefix` scan of the name.
+#[inline]
 fn positional_alias_index(name: &str) -> Option<usize> {
+    if name.len() < 8 {
+        return None;
+    }
     let rest = name.strip_prefix("argument")?;
     if rest.is_empty() {
         return Some(0);
@@ -5014,6 +5022,12 @@ struct VmProgram {
     /// inside the hottest boundary there is, and it is trivially removable: the roles
     /// cannot change after compilation, so they are computed once and indexed.
     counter_flags: OnceLock<Vec<bool>>,
+    /// Per-slot "is owned" flags, built once on first use.
+    ///
+    /// `vm_names_bound` runs on every call and used to do `owned.contains(&i)` for
+    /// every slot — O(slots × owned) per call. The roles cannot change after
+    /// compilation, so they are computed once and indexed.
+    owned_flags: OnceLock<Vec<bool>>,
 }
 
 impl VmProgram {
@@ -5027,6 +5041,21 @@ impl VmProgram {
             let mut flags = vec![false; self.slots.len()];
             for counter in &self.counters {
                 if let Some(flag) = flags.get_mut(*counter as usize) {
+                    *flag = true;
+                }
+            }
+            flags
+        });
+        flags.get(i).copied().unwrap_or(false)
+    }
+
+    /// Is slot `i` owned by this program? Computed once, then O(1).
+    #[inline]
+    fn is_owned(&self, i: usize) -> bool {
+        let flags = self.owned_flags.get_or_init(|| {
+            let mut flags = vec![false; self.slots.len()];
+            for slot in &self.owned {
+                if let Some(flag) = flags.get_mut(*slot as usize) {
                     *flag = true;
                 }
             }
@@ -5055,6 +5084,7 @@ impl VmProgram {
             calls_out: false,
             counters: Vec::new(),
             counter_flags: OnceLock::new(),
+            owned_flags: OnceLock::new(),
         }
     }
 }
@@ -6124,7 +6154,7 @@ fn vm_compile_function(
 fn vm_summarise(prog: &mut VmProgram) {
     prog.externals.clear();
     for (i, name) in prog.slots.iter().enumerate() {
-        if name.is_empty() || prog.owned.contains(&(i as u16)) {
+        if name.is_empty() || prog.is_owned(i) {
             continue;
         }
         prog.externals.push(name.clone());
@@ -6495,10 +6525,9 @@ fn vm_names_bound(prog: &VmProgram, ctx: &ExecContext<'_>) -> bool {
     // the same reason — checked here, once, rather than mid-block.
     prog.subs.iter().all(|sub| vm_names_bound(sub, ctx))
         && prog.slots.iter().enumerate().all(|(i, name)| {
-            let i = i as u16;
             // `Reps` and the `for` item are bound by the loop, at every level; a
             // scratch slot is the compiler's own and names nothing.
-            name.is_empty() || prog.owned.contains(&i) || ctx.has_var(name)
+            name.is_empty() || prog.is_owned(i) || ctx.has_var(name)
         })
 }
 
@@ -7964,7 +7993,7 @@ fn vm_run(
     // the loop's own bindings (`Reps`, the `for` item) die with the loop frame, so
     // neither is written anywhere.
     for (i, name) in prog.slots.iter().enumerate() {
-        if name.is_empty() || prog.owned.contains(&(i as u16)) {
+        if name.is_empty() || prog.is_owned(i) {
             continue;
         }
         let v = std::mem::replace(&mut values[i], Value::Empty);
