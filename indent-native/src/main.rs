@@ -9714,6 +9714,23 @@ fn invoke_function(
     }
 
     if !f.params.is_empty() {
+        // Fast path: the overwhelmingly common call — no named arguments, no
+        // varargs, no declared parameter types, no defaults, and exactly as many
+        // arguments as parameters. Every check the general loop makes per
+        // parameter is known to be false here, so the parameters are bound
+        // straight into the frame.
+        let plain = named.is_empty()
+            && positional.len() == f.params.len()
+            && f.params
+                .iter()
+                .all(|p| !p.is_varargs && p.ty.is_none() && p.default_value.is_none());
+        if plain {
+            if let Some(frame) = ctx.frames.last_mut() {
+                for (param, value) in f.params.iter().zip(positional.iter()) {
+                    frame.bind(&param.name, value.clone());
+                }
+            }
+        } else {
         let has_varargs = f.params.last().map_or(false, |p| p.is_varargs);
         if !has_varargs && positional.len() > f.params.len() {
             ctx.pop_frame();
@@ -9777,6 +9794,7 @@ fn invoke_function(
             };
 
             ctx.define_local(&param.name, value);
+        }
         }
     }
 
