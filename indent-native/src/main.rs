@@ -2898,9 +2898,9 @@ fn expr_approx_bytes(e: &Expr) -> usize {
             base + callee.iter().map(|c| c.len() + 24).sum::<usize>()
                 + args.iter().map(expr_approx_bytes).sum::<usize>()
         }
-        Expr::Unary { op, rhs } => base + op.len() + expr_approx_bytes(rhs),
-        Expr::Binary { op, lhs, rhs } => {
-            base + op.len() + expr_approx_bytes(lhs) + expr_approx_bytes(rhs)
+        Expr::Unary { op, rhs } => base + expr_approx_bytes(rhs),
+        Expr::Binary { op: _, lhs, rhs } => {
+            base + expr_approx_bytes(lhs) + expr_approx_bytes(rhs)
         }
         Expr::Comprehension {
             kind,
@@ -5281,12 +5281,9 @@ fn vm_compile_expr(e: &Expr, prog: &mut VmProgram) -> bool {
             if !vm_compile_expr(rhs, prog) {
                 return false;
             }
-            match UnaryOp::from_name(op) {
-                Some(op) => prog.instrs.push(VmInstr::Unary(op)),
-                None => return false,
-            }
+            prog.instrs.push(VmInstr::Unary(*op));
         }
-        Expr::Binary { op, lhs, rhs } if op == "and" || op == "or" => {
+        Expr::Binary { op, lhs, rhs } if *op == BinaryOp::And || *op == BinaryOp::Or => {
             // Short-circuit, as `eval_ast` does: the right operand is only
             // evaluated when the left one does not decide the answer. Compiling
             // these into `Bin` would evaluate both sides, which is a different
@@ -5296,7 +5293,7 @@ fn vm_compile_expr(e: &Expr, prog: &mut VmProgram) -> bool {
                 return false;
             }
             let keep_jump = prog.instrs.len();
-            prog.instrs.push(if op == "and" {
+            prog.instrs.push(if *op == BinaryOp::And {
                 VmInstr::JumpIfFalseKeep(0)
             } else {
                 VmInstr::JumpIfTrueKeep(0)
@@ -5310,7 +5307,7 @@ fn vm_compile_expr(e: &Expr, prog: &mut VmProgram) -> bool {
             // The left operand decided it: drop it and push the answer.
             let decided = prog.instrs.len();
             prog.instrs.push(VmInstr::Pop);
-            prog.instrs.push(VmInstr::Const(Value::Bool(op == "or")));
+            prog.instrs.push(VmInstr::Const(Value::Bool(*op == BinaryOp::Or)));
             let end = prog.instrs.len();
             match &mut prog.instrs[keep_jump] {
                 VmInstr::JumpIfFalseKeep(target) | VmInstr::JumpIfTrueKeep(target) => {
@@ -5330,11 +5327,7 @@ fn vm_compile_expr(e: &Expr, prog: &mut VmProgram) -> bool {
             if !vm_compile_expr(rhs, prog) {
                 return false;
             }
-            // Resolved here, once, rather than matched as text on every pass.
-            match BinaryOp::from_name(op) {
-                Some(op) => prog.instrs.push(VmInstr::Bin(op)),
-                None => return false,
-            }
+            prog.instrs.push(VmInstr::Bin(*op));
         }
         Expr::Ternary {
             cond,
@@ -17039,9 +17032,12 @@ enum Expr {
         step: Option<Box<Expr>>,
     },
     Call { callee: Vec<String>, args: Vec<Expr> },
-    Unary { op: String, rhs: Box<Expr> },
+    /// The operator is the enum, not a `String`: an expression node used to own a
+    /// heap-allocated operator name per `+`, `==` and `and`, which is a malloc and
+    /// a free for every operator in every expression the parser builds.
+    Unary { op: UnaryOp, rhs: Box<Expr> },
     Binary {
-        op: String,
+        op: BinaryOp,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
@@ -17400,12 +17396,12 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
         }
         Expr::Unary { op, rhs } => {
             let v = eval_ast(rhs, ctx)?;
-            apply_unary(op, v)
+            apply_unary(op.as_str(), v)
         }
         Expr::Binary { op, lhs, rhs } => {
             // Python-style short-circuit: for `and`/`or`, only evaluate the
             // right operand when the left doesn't already decide the result.
-            if op == "and" {
+            if *op == BinaryOp::And {
                 let a = eval_ast(lhs, ctx)?;
                 if !a.to_bool() {
                     return Ok(Value::Bool(false));
@@ -17413,7 +17409,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
                 let b = eval_ast(rhs, ctx)?;
                 return Ok(Value::Bool(b.to_bool()));
             }
-            if op == "or" {
+            if *op == BinaryOp::Or {
                 let a = eval_ast(lhs, ctx)?;
                 if a.to_bool() {
                     return Ok(Value::Bool(true));
@@ -17423,7 +17419,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             let a = eval_ast(lhs, ctx)?;
             let b = eval_ast(rhs, ctx)?;
-            eval_binary(op, a, b, ctx)
+            eval_binary(op.as_str(), a, b, ctx)
         }
         Expr::Comprehension { kind, result_expr, key_expr, item_name, iterable, condition } => {
             let iter = eval_ast(iterable, ctx)?;
@@ -18597,7 +18593,7 @@ impl ExprParser {
             if self.match_ident("or") {
                 let rhs = self.parse_and()?;
                 node = Expr::Binary {
-                    op: "or".to_string(),
+                    op: BinaryOp::Or,
                     lhs: Box::new(node),
                     rhs: Box::new(rhs),
                 };
@@ -18614,7 +18610,7 @@ impl ExprParser {
             if self.match_ident("or") {
                 let rhs = self.parse_and()?;
                 node = Expr::Binary {
-                    op: "or".to_string(),
+                    op: BinaryOp::Or,
                     lhs: Box::new(node),
                     rhs: Box::new(rhs),
                 };
@@ -18643,7 +18639,7 @@ impl ExprParser {
             if self.match_ident("and") {
                 let rhs = self.parse_cmp()?;
                 node = Expr::Binary {
-                    op: "and".to_string(),
+                    op: BinaryOp::And,
                     lhs: Box::new(node),
                     rhs: Box::new(rhs),
                 };
@@ -18654,41 +18650,55 @@ impl ExprParser {
         Ok(node)
     }
 
+    /// The comparison operator the next token denotes, or `None` when it is not
+    /// a comparison at all.
+    fn cmp_op(&self) -> Option<BinaryOp> {
+        if self.peek_ident("not") && self.peek_ident_n(1, "in") {
+            return Some(BinaryOp::NotIn);
+        }
+        if self.peek_ident("is") && self.peek_ident_n(1, "not") {
+            return Some(BinaryOp::IsNot);
+        }
+        if self.peek_ident("is") {
+            return Some(BinaryOp::Is);
+        }
+        if self.peek_ident("in") {
+            return Some(BinaryOp::In);
+        }
+        match self.peek() {
+            Some(Token::Sym(s)) => match s.as_str() {
+                "==" => Some(BinaryOp::Eq),
+                "!=" => Some(BinaryOp::Ne),
+                ">" => Some(BinaryOp::Gt),
+                ">=" => Some(BinaryOp::Ge),
+                "<" => Some(BinaryOp::Lt),
+                "<=" => Some(BinaryOp::Le),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Consume the comparison operator `cmp_op` just reported.
+    fn take_cmp_op(&mut self, op: BinaryOp) {
+        match op {
+            BinaryOp::NotIn | BinaryOp::IsNot => self.i += 2,
+            _ => self.i += 1,
+        }
+    }
+
     fn parse_cmp(&mut self) -> Result<Expr, String> {
         let mut node = self.parse_bit_or()?;
         loop {
-            let op = if self.peek_ident("not") && self.peek_ident_n(1, "in") {
-                self.i += 2;
-                "not in".to_string()
-            } else if self.peek_ident("is") && self.peek_ident_n(1, "not") {
-                self.i += 2;
-                "is not".to_string()
-            } else if self.match_ident("is") {
-                "is".to_string()
-            } else if self.match_ident("in") {
-                "in".to_string()
-            } else {
-                match self.peek() {
-                    Some(Token::Sym(s)) if ["==", "!=", ">", ">=", "<", "<="].contains(&s.as_str()) => {
-                        let op = s.clone();
-                        let _ = self.next();
-                        op
-                    }
-                    _ => break,
-                }
-            };
+            let Some(op) = self.cmp_op() else { break };
+            self.take_cmp_op(op);
             let rhs = self.parse_add()?;
             // Check if next token is another comparison (chained: a < b < c)
-            let next_is_cmp = match self.peek() {
-                Some(Token::Sym(s)) if ["==", "!=", ">", ">=", "<", "<="].contains(&s.as_str()) => true,
-                _ => self.peek_ident("in") || self.peek_ident("is")
-                    || (self.peek_ident("not") && self.peek_ident_n(1, "in")),
-            };
-            if next_is_cmp {
+            if self.cmp_op().is_some() {
                 // a < b < c  →  (a < b) AND (b < c)
                 // Save (a < b) as partial, then continue with b and next operator
                 let lhs_partial = Expr::Binary {
-                    op: op.clone(),
+                    op,
                     lhs: Box::new(node.clone()),
                     rhs: Box::new(rhs.clone()),
                 };
@@ -18696,46 +18706,25 @@ impl ExprParser {
                 let mut chain_parts = vec![lhs_partial];
                 let mut middle = rhs;
                 loop {
-                    let next_op = if self.peek_ident("not") && self.peek_ident_n(1, "in") {
-                        self.i += 2;
-                        "not in".to_string()
-                    } else if self.peek_ident("is") && self.peek_ident_n(1, "not") {
-                        self.i += 2;
-                        "is not".to_string()
-                    } else if self.match_ident("is") {
-                        "is".to_string()
-                    } else if self.match_ident("in") {
-                        "in".to_string()
-                    } else {
-                        match self.peek() {
-                            Some(Token::Sym(s)) if ["==", "!=", ">", ">=", "<", "<="].contains(&s.as_str()) => {
-                                let op = s.clone();
-                                let _ = self.next();
-                                op
-                            }
-                            _ => break,
-                        }
-                    };
+                    let Some(next_op) = self.cmp_op() else { break };
+                    self.take_cmp_op(next_op);
                     let next_rhs = self.parse_add()?;
                     chain_parts.push(Expr::Binary {
-                        op: next_op.clone(),
+                        op: next_op,
                         lhs: Box::new(middle.clone()),
                         rhs: Box::new(next_rhs.clone()),
                     });
                     middle = next_rhs;
                     // Check for further chaining
-                    let more = match self.peek() {
-                        Some(Token::Sym(s)) if ["==", "!=", ">", ">=", "<", "<="].contains(&s.as_str()) => true,
-                        _ => self.peek_ident("in") || self.peek_ident("is")
-                            || (self.peek_ident("not") && self.peek_ident_n(1, "in")),
-                    };
-                    if !more { break; }
+                    if self.cmp_op().is_none() {
+                        break;
+                    }
                 }
                 // Combine chain_parts with AND
                 let mut combined = chain_parts.remove(0);
                 for part in chain_parts {
                     combined = Expr::Binary {
-                        op: "and".to_string(),
+                        op: BinaryOp::And,
                         lhs: Box::new(combined),
                         rhs: Box::new(part),
                     };
@@ -18758,7 +18747,7 @@ impl ExprParser {
                 Some(Token::Sym(s)) if s == "|" => {
                     let _ = self.next();
                     let rhs = self.parse_bit_xor()?;
-                    node = Expr::Binary { op: "|".to_string(), lhs: Box::new(node), rhs: Box::new(rhs) };
+                    node = Expr::Binary { op: BinaryOp::BitOr, lhs: Box::new(node), rhs: Box::new(rhs) };
                 }
                 _ => break,
             }
@@ -18773,7 +18762,7 @@ impl ExprParser {
                 Some(Token::Sym(s)) if s == "^" => {
                     let _ = self.next();
                     let rhs = self.parse_bit_and()?;
-                    node = Expr::Binary { op: "^".to_string(), lhs: Box::new(node), rhs: Box::new(rhs) };
+                    node = Expr::Binary { op: BinaryOp::BitXor, lhs: Box::new(node), rhs: Box::new(rhs) };
                 }
                 _ => break,
             }
@@ -18788,7 +18777,7 @@ impl ExprParser {
                 Some(Token::Sym(s)) if s == "&" => {
                     let _ = self.next();
                     let rhs = self.parse_shift()?;
-                    node = Expr::Binary { op: "&".to_string(), lhs: Box::new(node), rhs: Box::new(rhs) };
+                    node = Expr::Binary { op: BinaryOp::BitAnd, lhs: Box::new(node), rhs: Box::new(rhs) };
                 }
                 _ => break,
             }
@@ -18801,7 +18790,7 @@ impl ExprParser {
         loop {
             match self.peek() {
                 Some(Token::Sym(s)) if s == "<<" || s == ">>" => {
-                    let op = s.clone();
+                    let op = if s == "<<" { BinaryOp::Shl } else { BinaryOp::Shr };
                     let _ = self.next();
                     let rhs = self.parse_add()?;
                     node = Expr::Binary { op, lhs: Box::new(node), rhs: Box::new(rhs) };
@@ -18816,7 +18805,8 @@ impl ExprParser {
         let mut node = self.parse_mul()?;
         loop {
             let op = match self.peek() {
-                Some(Token::Sym(s)) if s == "+" || s == "-" => s.clone(),
+                Some(Token::Sym(s)) if s == "+" => BinaryOp::Add,
+                Some(Token::Sym(s)) if s == "-" => BinaryOp::Sub,
                 _ => break,
             };
             let _ = self.next();
@@ -18834,7 +18824,9 @@ impl ExprParser {
         let mut node = self.parse_power()?;
         loop {
             let op = match self.peek() {
-                Some(Token::Sym(s)) if s == "*" || s == "/" || s == "%" => s.clone(),
+                Some(Token::Sym(s)) if s == "*" => BinaryOp::Mul,
+                Some(Token::Sym(s)) if s == "/" => BinaryOp::Div,
+                Some(Token::Sym(s)) if s == "%" => BinaryOp::Rem,
                 _ => break,
             };
             let _ = self.next();
@@ -18852,7 +18844,7 @@ impl ExprParser {
         let mut node = self.parse_unary()?;
         loop {
             let op = match self.peek() {
-                Some(Token::Sym(s)) if s == "**" => s.clone(),
+                Some(Token::Sym(s)) if s == "**" => BinaryOp::Pow,
                 _ => break,
             };
             let _ = self.next();
@@ -18868,8 +18860,13 @@ impl ExprParser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if let Some(Token::Sym(s)) = self.peek() {
-            if s == "+" || s == "-" || s == "~" {
-                let op = s.clone();
+            let op = match s.as_str() {
+                "+" => Some(UnaryOp::Pos),
+                "-" => Some(UnaryOp::Neg),
+                "~" => Some(UnaryOp::BitNot),
+                _ => None,
+            };
+            if let Some(op) = op {
                 let _ = self.next();
                 let rhs = self.parse_unary()?;
                 return Ok(Expr::Unary {
@@ -18881,7 +18878,7 @@ impl ExprParser {
         if self.match_ident("not") {
             let rhs = self.parse_unary()?;
             return Ok(Expr::Unary {
-                op: "not".to_string(),
+                op: UnaryOp::Not,
                 rhs: Box::new(rhs),
             });
         }
