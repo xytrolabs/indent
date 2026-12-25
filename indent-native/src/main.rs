@@ -5943,7 +5943,9 @@ fn vm_compile_function(
     // 2-arg call: `give a + b` compiled is 7.7x CPython against 4.6x walked, because
     // the per-call entry (slot setup, operand stack, write-back) costs more than two
     // statement dispatches. Removing the per-call binding walk and pooling the slot
-    // buffer did not close that gap, so the gate stays and the crossover is a loop.
+    // buffer did not close that gap, and neither did the later call-path work: with
+    // the gate removed again, `call_2arg` measured 0.21 us against 0.11 us walked.
+    // So the gate stays and the crossover is a loop.
     if !stmts_contain_loop(body) {
         return None;
     }
@@ -6376,12 +6378,24 @@ enum VmCallTarget {
 }
 
 /// Names that `invoke_callable_values` handles before it looks a callable up.
+///
+/// A length switch, not a `matches!` over eight literals: this runs on every call
+/// in a compiled loop, and the old form compared the callee against each name in
+/// turn. The lengths are all distinct, so one length check picks the candidate.
 fn vm_call_is_special(callee: &str) -> bool {
-    matches!(
-        callee,
-        "len" | "spawn" | "future" | "coop" | "parallel" | "run_file"
-            | "http_serve" | "interpolate"
-    ) || callee.starts_with("py.")
+    if callee.starts_with("py.") {
+        return true;
+    }
+    match callee.len() {
+        3 => callee == "len",
+        4 => callee == "coop",
+        5 => callee == "spawn",
+        6 => callee == "future",
+        8 => callee == "parallel" || callee == "run_file",
+        10 => callee == "http_serve",
+        11 => callee == "interpolate",
+        _ => false,
+    }
 }
 
 /// Resolve a call once, for the VM's call instruction.
@@ -6424,6 +6438,13 @@ fn vm_call_target(callee: &str, args: &[Value], ctx: &ExecContext<'_>) -> VmCall
                 Callable::External { .. } => VmCallTarget::UserCode,
                 Callable::Builtin(_) => VmCallTarget::Plain,
             };
+        }
+        // Not in the callables table. With no modules to search it cannot be a
+        // user function, so it is a builtin or a variable — no hand-over needed.
+        // This skips `resolve_callable`'s second lookup and module scan, which
+        // every builtin call in a compiled loop used to pay.
+        if ctx.rt.modules.is_empty() {
+            return VmCallTarget::Plain;
         }
     }
     match resolve_callable(callee, ctx) {
@@ -7016,7 +7037,14 @@ fn vm_run(
     let mut values: Vec<Value> = ctx.vm_values_pool.pop().unwrap_or_default();
     values.clear();
     values.reserve(prog.slots.len());
-    for name in &prog.slots {
+    for (i, name) in prog.slots.iter().enumerate() {
+        // A scratch slot names nothing, and a loop counter is bound by the program
+        // itself: reading either would walk every frame for a name that is not
+        // there. They start `Empty` and are written before they are read.
+        if name.is_empty() || prog.is_counter(i) {
+            values.push(Value::Empty);
+            continue;
+        }
         let v = ctx.get_var(name).unwrap_or(Value::Empty);
         values.push(v);
     }
@@ -8455,6 +8483,31 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
             return Err(format!("'{callee}' is not allowed in safe mode"));
         }
     }
+    // Fast path: a plain local function called with positional arguments only,
+    // with nothing that could shadow it. This is the canonical Indent call form
+    // (`greet "Ada"`, `acc is g0`), and it used to walk the whole dispatch chain
+    // below — a dozen name comparisons and two hash lookups — before reaching the
+    // same `invoke_function`.
+    if ctx.module_scope.is_empty()
+        && ctx.rt.classes.is_empty()
+        && ctx.rt.modules.is_empty()
+        && ctx.rt.async_funcs.is_empty()
+        && !vm_call_is_special(callee)
+        && !matches!(callee, "call_func" | "call_func_lenient" | "dispatch")
+    {
+        if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
+            if args.iter().all(|a| matches!(a, ArgItem::Positional(_))) {
+                let f = Arc::clone(f);
+                let mut positional: Vec<Value> = Vec::with_capacity(args.len());
+                for a in args {
+                    if let ArgItem::Positional(expr) = a {
+                        positional.push(eval_expr(expr, ctx)?);
+                    }
+                }
+                return invoke_function(&f, &positional, &HashMap::new(), ctx);
+            }
+        }
+    }
     // Sized from the argument list: `vec![]` grows 1 -> 4 -> 8, so a 5-argument
     // call reallocated twice. `with_capacity(0)` still does not allocate, so the
     // no-argument case is unchanged. (Not pooled like `invoke_callable_expr`: this
@@ -9607,12 +9660,7 @@ fn invoke_callable_values(
     // special-case name comparisons below. The names that have special handling
     // are ruled out in one match rather than one comparison each.
     if ctx.module_scope.is_empty() && ctx.rt.async_funcs.is_empty() {
-        let special = matches!(
-            callee,
-            "len" | "spawn" | "future" | "coop" | "parallel" | "run_file"
-                | "http_serve" | "interpolate"
-        ) || callee.starts_with("py.");
-        if !special {
+        if !vm_call_is_special(callee) {
             if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
                 let f = Arc::clone(f);
                 return invoke_function(&f, positional, &HashMap::new(), ctx);
@@ -17709,6 +17757,11 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
     // *eagerly* — so every `+`, `==` and `in` deep-copied both operands (a fresh
     // String or a whole list/dict) purely to discover there was no method to
     // call. A discriminant test replaces those copies.
+    //
+    // The whole dispatch is skipped when neither operand is an Object: that is
+    // the common case, and it used to pay a string match over `op` before the
+    // real one below.
+    if matches!(&a, Value::Object { .. }) || matches!(&b, Value::Object { .. }) {
     match op {
         "+" => {
             if matches!(&a, Value::Object { .. }) {
@@ -17800,6 +17853,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
             }
         }
         _ => {}
+    }
     }
 
     match op {
