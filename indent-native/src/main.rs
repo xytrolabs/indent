@@ -111,7 +111,7 @@ fn to_map(src: &HashMap<String, Value>) -> Map<String, Value> {
 fn dict_to_map(src: &SmallDict) -> Map<String, Value> {
     let mut out = Map::default();
     for (k, v) in src {
-        out.insert(k.clone(), v.clone());
+        out.insert(k.to_string(), v.clone());
     }
     out
 }
@@ -137,8 +137,8 @@ fn dict_to_map(src: &SmallDict) -> Map<String, Value> {
 enum SmallDict {
     #[default]
     Empty,
-    Small(Vec<(String, Value)>),
-    Large(HashMap<String, Value>),
+    Small(Vec<(SharedStr, Value)>),
+    Large(HashMap<SharedStr, Value>),
 }
 
 /// How many keys a `SmallDict` keeps in a `Vec` before promoting to a hash map.
@@ -190,7 +190,8 @@ impl SmallDict {
         self.get(key).is_some()
     }
 
-    fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+    fn insert(&mut self, key: impl Into<SharedStr>, value: Value) -> Option<Value> {
+        let key: SharedStr = key.into();
         match self {
             SmallDict::Empty => {
                 let mut pairs = Vec::with_capacity(4);
@@ -206,7 +207,7 @@ impl SmallDict {
                     pairs.push((key, value));
                     return None;
                 }
-                let mut map: HashMap<String, Value> = pairs.drain(..).collect();
+                let mut map: HashMap<SharedStr, Value> = pairs.drain(..).collect();
                 map.insert(key, value);
                 *self = SmallDict::Large(map);
                 None
@@ -237,7 +238,7 @@ impl SmallDict {
         }
     }
 
-    fn keys(&self) -> impl Iterator<Item = &String> {
+    fn keys(&self) -> impl Iterator<Item = &SharedStr> {
         self.iter().map(|(k, _)| k)
     }
 
@@ -264,7 +265,7 @@ impl SmallDict {
     }
 
     /// Keep only the pairs `f` accepts.
-    fn retain<F: FnMut(&String, &Value) -> bool>(&mut self, mut f: F) {
+    fn retain<F: FnMut(&SharedStr, &Value) -> bool>(&mut self, mut f: F) {
         match self {
             SmallDict::Empty => {}
             SmallDict::Small(pairs) => pairs.retain(|(k, v)| f(k, v)),
@@ -278,9 +279,17 @@ impl From<HashMap<String, Value>> for SmallDict {
         // A map that arrived as a hash map but is small still gets the scan: the
         // point is the representation, not how the dict was built.
         if map.len() <= SMALL_DICT_MAX {
-            SmallDict::Small(map.into_iter().collect())
+            SmallDict::Small(
+                map.into_iter()
+                    .map(|(k, v)| (SharedStr::from(k), v))
+                    .collect(),
+            )
         } else {
-            SmallDict::Large(map)
+            SmallDict::Large(
+                map.into_iter()
+                    .map(|(k, v)| (SharedStr::from(k), v))
+                    .collect(),
+            )
         }
     }
 }
@@ -295,17 +304,27 @@ impl FromIterator<(String, Value)> for SmallDict {
     }
 }
 
+impl FromIterator<(SharedStr, Value)> for SmallDict {
+    fn from_iter<I: IntoIterator<Item = (SharedStr, Value)>>(iter: I) -> Self {
+        let mut out = SmallDict::new();
+        for (k, v) in iter {
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
 /// Iterator over a `SmallDict`'s pairs, whichever representation it is in. An
 /// enum rather than a boxed trait object so that walking a dict — which happens
 /// in every `for (k, v) in d` and every dump — allocates nothing.
 enum DictIter<'a> {
     Empty,
-    Small(std::slice::Iter<'a, (String, Value)>),
-    Large(std::collections::hash_map::Iter<'a, String, Value>),
+    Small(std::slice::Iter<'a, (SharedStr, Value)>),
+    Large(std::collections::hash_map::Iter<'a, SharedStr, Value>),
 }
 
 impl<'a> Iterator for DictIter<'a> {
-    type Item = (&'a String, &'a Value);
+    type Item = (&'a SharedStr, &'a Value);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -317,7 +336,7 @@ impl<'a> Iterator for DictIter<'a> {
 }
 
 impl<'a> IntoIterator for &'a SmallDict {
-    type Item = (&'a String, &'a Value);
+    type Item = (&'a SharedStr, &'a Value);
     type IntoIter = DictIter<'a>;
 
     fn into_iter(self) -> DictIter<'a> {
@@ -1103,6 +1122,26 @@ impl PartialEq<&str> for SharedStr {
 impl PartialEq<String> for SharedStr {
     fn eq(&self, other: &String) -> bool {
         self.0.as_str() == other.as_str()
+    }
+}
+
+impl std::hash::Hash for SharedStr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash the bytes, not the `Arc` pointer: two handles on equal text must
+        // hash the same, and a dict key is looked up by `&str` through `Borrow`.
+        self.0.as_str().hash(state);
+    }
+}
+
+impl PartialOrd for SharedStr {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SharedStr {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
     }
 }
 
@@ -7376,7 +7415,7 @@ fn vm_run(
                             let value =
                                 std::mem::replace(&mut stack[sp + pair * 2 + 1], Value::Empty);
                             let key = match key {
-                                Value::StrShared(s) => s.into_string(),
+                                Value::StrShared(s) => s,
                                 // The tree-walker's message for the same mistake.
                                 _ => return Err("Dictionary keys must evaluate to string values".to_string()),
                             };
@@ -7557,8 +7596,11 @@ fn vm_run(
                                 items[idx] = value;
                             }
                             Value::DictShared(map) => {
+                                // The key is already a shared string: moving it into
+                                // the dict is a refcount bump, not a copy. `d["k"] is 1`
+                                // in a loop used to allocate a fresh `String` per write.
                                 let key = match index {
-                                    Value::StrShared(s) => s.to_string(),
+                                    Value::StrShared(s) => s,
                                     _ => {
                                         return Err(format!(
                                             "Dictionary key must be a string, got {}: {}",
@@ -10883,7 +10925,7 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             let mut keys = map.keys().cloned().collect::<Vec<_>>();
             keys.sort();
             Some(Ok(Value::List(
-                keys.into_iter().map(Value::Str).collect::<Vec<_>>(),
+                keys.into_iter().map(|k| Value::Str(k.to_string())).collect::<Vec<_>>(),
             )))
         }
         "values" => {
@@ -11417,7 +11459,7 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             let mut out = Vec::with_capacity(keys.len());
             for key in keys {
                 if let Some(value) = map.get(&key) {
-                    out.push(Value::List(vec![Value::Str(key), value.clone()]));
+                    out.push(Value::List(vec![Value::Str(key.to_string()), value.clone()]));
                 }
             }
             Some(Ok(Value::List(out)))
@@ -15032,7 +15074,7 @@ fn value_to_toml(v: &Value) -> Option<toml::Value> {
             let mut t = toml::map::Map::new();
             for (k, v) in d {
                 if let Some(tv) = value_to_toml(v) {
-                    t.insert(k.clone(), tv);
+                    t.insert(k.to_string(), tv);
                 }
             }
             Some(toml::Value::Table(t))
@@ -16260,7 +16302,7 @@ fn value_to_json(value: &Value) -> JsonValue {
         Value::DictShared(items) => {
             let mut out = JsonMap::new();
             for (k, v) in items {
-                out.insert(k.clone(), value_to_json(v));
+                out.insert(k.to_string(), value_to_json(v));
             }
             JsonValue::Object(out)
         }
@@ -16638,7 +16680,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &Value) -> Result<(), Strin
             }
             if let Some(Value::DictShared(h)) = m.get("headers") {
                 for (k, v) in h {
-                    extra.push((k.clone(), v.to_string()));
+                    extra.push((k.to_string(), v.to_string()));
                 }
             }
         }
@@ -17278,7 +17320,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             for (k_expr, v_expr) in items {
                 let k_val = eval_ast(k_expr, ctx)?;
                 let key = match k_val {
-                    Value::StrShared(s) => s.into_string(),
+                    Value::StrShared(s) => s,
                     _ => return Err("Dictionary keys must evaluate to string values".to_string()),
                 };
                 let value = eval_ast(v_expr, ctx)?;
@@ -17905,7 +17947,7 @@ fn assign_index_value(target: Value, index: Value, replacement: Value) -> Result
         }
         Value::DictShared(mut map) => {
             let key = match index {
-                Value::StrShared(s) => s.into_string(),
+                Value::StrShared(s) => s,
                 _ => return Err(format!("Dictionary key must be a string, got {}: {}", index.type_name(), index)),
             };
             map.insert(key, replacement);
