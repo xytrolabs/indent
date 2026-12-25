@@ -2006,7 +2006,10 @@ struct Runtime {
     /// times a second. Parsing is context-free, so the AST is cached here and
     /// reused. Shared across module runtimes (like `module_cache`), so a
     /// std-library expression is parsed once per process.
-    expr_cache: Arc<RwLock<Map<String, Arc<Expr>>>>,
+    ///
+    /// Bounded by retained *bytes*, not entry count: a program that generates
+    /// long expressions at runtime would otherwise hold 20 000 large ASTs.
+    expr_cache: Arc<RwLock<ExprCache>>,
     /// Merged metadata per class name — the field slots and the method table —
     /// shared by every instance of that class (see `Runtime::class_meta`). Each
     /// entry records the class generation it was built for, so a later `class`
@@ -2193,7 +2196,7 @@ impl Runtime {
             classes: Arc::default(),
             module_cache: Arc::new(Mutex::new(HashMap::new())),
             module_loading: Arc::new(Mutex::new(HashSet::new())),
-            expr_cache: Arc::new(RwLock::new(Map::default())),
+            expr_cache: Arc::new(RwLock::new(ExprCache::new())),
             class_meta_cache: HashMap::new(),
             class_gen: 0,
             expr_memo: (0..EXPR_MEMO_SLOTS).map(|_| None).collect(),
@@ -2212,7 +2215,7 @@ impl Runtime {
             classes: Arc::default(),
             module_cache: cache,
             module_loading: Arc::new(Mutex::new(HashSet::new())),
-            expr_cache: Arc::new(RwLock::new(Map::default())),
+            expr_cache: Arc::new(RwLock::new(ExprCache::new())),
             class_meta_cache: HashMap::new(),
             class_gen: 0,
             expr_memo: (0..EXPR_MEMO_SLOTS).map(|_| None).collect(),
@@ -2227,7 +2230,7 @@ impl Runtime {
         module_dir: PathBuf,
         cache: Arc<Mutex<HashMap<PathBuf, Arc<ModuleInstance>>>>,
         loading: Arc<Mutex<HashSet<PathBuf>>>,
-        exprs: Arc<RwLock<Map<String, Arc<Expr>>>>,
+        exprs: Arc<RwLock<ExprCache>>,
     ) -> Self {
         Self {
             module_dir,
@@ -2256,19 +2259,11 @@ impl Runtime {
         // serialised against every other thread, even though the lookup is a
         // pure read after the first parse.
         if let Some(hit) = self.expr_cache.read().unwrap().get(expr) {
-            return Ok(hit.clone());
+            return Ok(hit);
         }
         let parsed = Arc::new(parse_expr_ast(expr)?);
         let mut cache = self.expr_cache.write().unwrap();
-        // Expression text is usually a fixed set taken from the program, but a
-        // long-running service can build it at runtime (templates, filters), and
-        // this map is shared for the life of the process. Past the cap we stop
-        // adding new entries rather than evicting: evicting would let a program
-        // near the cap re-parse everything on every pass, which is far worse than
-        // a few uncached texts. Existing entries keep serving hits.
-        if cache.len() < EXPR_CACHE_MAX {
-            cache.insert(expr.to_string(), parsed.clone());
-        }
+        cache.insert(expr, parsed.clone());
         Ok(parsed)
     }
 
@@ -2804,6 +2799,149 @@ struct ExprMemoSlot {
 /// program, but a long-running service can generate it at runtime, so this keeps
 /// that growth bounded rather than unbounded.
 const EXPR_CACHE_MAX: usize = 20_000;
+
+/// Default byte ceiling for the parsed-expression cache.
+///
+/// The old bound was an entry count, which says nothing about memory: 20 000
+/// one-character expressions and 20 000 long ones are the same count and very
+/// different sizes. This is the retained-bytes ceiling instead — roughly 8 MB of
+/// expression text plus ASTs, which is far more than any real program's fixed set
+/// of expressions needs and small enough that a program generating expressions in
+/// a loop cannot grow without bound.
+const EXPR_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The parsed-expression cache: a map plus an approximate byte total.
+///
+/// Lookup is the same single hash probe it always was — the accounting is only
+/// touched on insert, so a cache hit pays nothing for it.
+struct ExprCache {
+    entries: Map<String, Arc<Expr>>,
+    /// Approximate retained bytes: the key text plus the AST's own size.
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl ExprCache {
+    fn new() -> Self {
+        Self {
+            entries: Map::default(),
+            bytes: 0,
+            max_bytes: EXPR_CACHE_MAX_BYTES,
+        }
+    }
+
+    #[inline]
+    fn get(&self, expr: &str) -> Option<Arc<Expr>> {
+        self.entries.get(expr).cloned()
+    }
+
+    /// Remember `expr`'s AST, evicting when the ceiling would be crossed.
+    ///
+    /// Eviction clears the whole cache rather than picking victims: the entries
+    /// are a program's fixed set of expressions, so the ceiling is only reached by
+    /// a program that generates expressions at runtime, and a clear is O(1) in
+    /// bookkeeping and cannot thrash on a single hot entry the way a
+    /// one-at-a-time eviction would.
+    fn insert(&mut self, expr: &str, ast: Arc<Expr>) {
+        if self.entries.contains_key(expr) {
+            return;
+        }
+        let cost = expr.len() + expr_approx_bytes(&ast);
+        if self.bytes + cost > self.max_bytes {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        // A single expression larger than the whole ceiling is not cached: it
+        // would be evicted immediately and re-parsed on every use anyway.
+        if cost > self.max_bytes {
+            return;
+        }
+        self.entries.insert(expr.to_string(), ast);
+        self.bytes += cost;
+    }
+}
+
+/// Approximate retained size of an expression AST, in bytes.
+///
+/// Walks the tree once at insert time — a cache insert happens once per distinct
+/// expression, so the walk is paid once and never on a hit. The estimate is the
+/// node's own `size_of` plus the heap it owns (strings, vectors, boxed children),
+/// which is what the ceiling is there to bound.
+fn expr_approx_bytes(e: &Expr) -> usize {
+    let base = std::mem::size_of::<Expr>();
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Empty => base,
+        Expr::Str(s) => base + s.len(),
+        Expr::Var(parts) => base + parts.iter().map(|p| p.len() + 24).sum::<usize>(),
+        Expr::List(items) => base + items.iter().map(expr_approx_bytes).sum::<usize>(),
+        Expr::Dict(pairs) => {
+            base + pairs
+                .iter()
+                .map(|(k, v)| expr_approx_bytes(k) + expr_approx_bytes(v))
+                .sum::<usize>()
+        }
+        Expr::Index { target, index } => {
+            base + expr_approx_bytes(target) + expr_approx_bytes(index)
+        }
+        Expr::Slice {
+            target,
+            start,
+            end,
+            step,
+        } => {
+            base + expr_approx_bytes(target)
+                + start.as_ref().map_or(0, |x| expr_approx_bytes(x))
+                + end.as_ref().map_or(0, |x| expr_approx_bytes(x))
+                + step.as_ref().map_or(0, |x| expr_approx_bytes(x))
+        }
+        Expr::Call { callee, args } => {
+            base + callee.iter().map(|c| c.len() + 24).sum::<usize>()
+                + args.iter().map(expr_approx_bytes).sum::<usize>()
+        }
+        Expr::Unary { op, rhs } => base + op.len() + expr_approx_bytes(rhs),
+        Expr::Binary { op, lhs, rhs } => {
+            base + op.len() + expr_approx_bytes(lhs) + expr_approx_bytes(rhs)
+        }
+        Expr::Comprehension {
+            kind,
+            result_expr,
+            key_expr,
+            item_name,
+            iterable,
+            condition,
+        } => {
+            base + kind.len()
+                + item_name.len()
+                + expr_approx_bytes(result_expr)
+                + key_expr.as_ref().map_or(0, |x| expr_approx_bytes(x))
+                + expr_approx_bytes(iterable)
+                + condition.as_ref().map_or(0, |x| expr_approx_bytes(x))
+        }
+        Expr::Lambda { params, body } => {
+            base + params.iter().map(|p| p.len() + 24).sum::<usize>()
+                + expr_approx_bytes(body)
+        }
+        Expr::Ternary {
+            cond,
+            true_expr,
+            false_expr,
+        } => {
+            base + expr_approx_bytes(cond)
+                + expr_approx_bytes(true_expr)
+                + expr_approx_bytes(false_expr)
+        }
+        Expr::Member { target, field } => base + field.len() + expr_approx_bytes(target),
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+        } => {
+            base + method.len()
+                + expr_approx_bytes(target)
+                + args.iter().map(expr_approx_bytes).sum::<usize>()
+        }
+    }
+}
 
 /// Slots in `Runtime::expr_memo`. A power of two so the index is a mask.
 ///
