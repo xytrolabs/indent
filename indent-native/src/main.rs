@@ -24505,4 +24505,186 @@ if len(s) == 2
             "\x1b[38;2;255;77;77mé\x1b[0m\x1b[38;2;255;77;77m🚀\x1b[0m"
         );
     }
+
+    // ---- Pooled-frame and buffer retention ---------------------------------
+    //
+    // These pin the memory behaviour of the pools, which is invisible to the
+    // language-level suite: a frame that keeps a value alive, or a buffer that
+    // keeps an oversized allocation, is a leak that no program output shows.
+
+    /// A pooled frame must drop the values it held, not just reset its live count.
+    #[test]
+    fn pooled_frame_releases_held_values() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        let shared = SharedStr::from("a payload that must not outlive the frame");
+        let before = Arc::strong_count(&shared.0);
+
+        ctx.push_frame();
+        ctx.define_local("held", Value::StrShared(shared.clone()));
+        assert_eq!(Arc::strong_count(&shared.0), before + 1);
+        ctx.pop_frame();
+
+        assert_eq!(
+            Arc::strong_count(&shared.0),
+            before,
+            "a pooled frame kept the value it held alive"
+        );
+    }
+
+    /// A recycled frame must not expose the previous call's variables.
+    #[test]
+    fn reused_frame_does_not_expose_stale_variables() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        ctx.push_frame();
+        ctx.define_local("stale", Value::Int(7));
+        assert!(ctx.frames.last().unwrap().find("stale").is_some());
+        ctx.pop_frame();
+
+        ctx.push_frame();
+        assert!(
+            ctx.frames.last().unwrap().find("stale").is_none(),
+            "a recycled frame exposed a variable from the previous call"
+        );
+        assert!(ctx.get_var("stale").is_none());
+        ctx.pop_frame();
+    }
+
+    /// An oversized frame is truncated before shrinking, so its capacity really
+    /// drops — `shrink_to` alone cannot go below the vector's length.
+    #[test]
+    fn oversized_frame_is_truncated_and_shrunk() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        ctx.push_frame();
+        for i in 0..200 {
+            ctx.define_local(&format!("v{i}"), Value::Int(i));
+        }
+        assert_eq!(ctx.frames.last().unwrap().used, 200);
+        ctx.pop_frame();
+
+        let pooled = &ctx.frame_pool[0];
+        assert!(
+            pooled.vars.len() <= 64,
+            "oversized frame kept {} slots",
+            pooled.vars.len()
+        );
+        assert!(
+            pooled.vars.capacity() <= 64,
+            "oversized frame kept capacity {}",
+            pooled.vars.capacity()
+        );
+        assert_eq!(pooled.used, 0);
+    }
+
+    /// A frame with a normal number of locals keeps its reusable slots.
+    #[test]
+    fn normal_frame_keeps_its_reusable_slots() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        ctx.push_frame();
+        for i in 0..8 {
+            ctx.define_local(&format!("v{i}"), Value::Int(i));
+        }
+        ctx.pop_frame();
+
+        let pooled = &ctx.frame_pool[0];
+        assert_eq!(pooled.vars.len(), 8, "a small frame lost its reusable slots");
+        assert_eq!(pooled.used, 0);
+    }
+
+    /// An oversized argument buffer is shrunk back to a working size.
+    #[test]
+    fn oversized_argument_buffer_is_shrunk_when_returned() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        let mut big: Vec<Value> = Vec::with_capacity(1024);
+        big.push(Value::Int(1));
+        ctx.give_args(big);
+
+        let pooled = &ctx.call_args_pool[0];
+        assert!(
+            pooled.capacity() <= 16,
+            "argument buffer kept capacity {}",
+            pooled.capacity()
+        );
+        assert!(pooled.is_empty());
+    }
+
+    /// An oversized VM slot buffer is shrunk back to a working size.
+    #[test]
+    fn oversized_vm_slot_buffer_is_shrunk_when_returned() {
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+
+        let mut prog = VmProgram::new();
+        for i in 0..200 {
+            let slot = vm_slot(&mut prog.slots, &format!("s{i}"));
+            prog.owned.push(slot);
+        }
+        prog.instrs.push(VmInstr::EndBody { declared: false });
+
+        vm_run(None, None, &prog, &mut ctx).expect("empty program runs");
+
+        let pooled = &ctx.vm_values_pool[0];
+        assert!(
+            pooled.capacity() <= 64,
+            "VM slot buffer kept capacity {}",
+            pooled.capacity()
+        );
+    }
+
+    /// The expression cache stays under its byte ceiling and evicts when full.
+    #[test]
+    fn expression_cache_respects_its_byte_ceiling() {
+        let mut cache = ExprCache::new();
+        cache.max_bytes = 4096;
+
+        for i in 0..500 {
+            let text = format!("value_{i} + 1");
+            let ast = Arc::new(parse_expr_ast(&text).expect("parses"));
+            cache.insert(&text, ast);
+        }
+
+        assert!(
+            cache.bytes <= cache.max_bytes,
+            "cache retained {} bytes against a {} byte ceiling",
+            cache.bytes,
+            cache.max_bytes
+        );
+        assert!(cache.entries.len() < 500, "cache never evicted");
+    }
+
+    /// An expression larger than the whole ceiling is not cached at all.
+    #[test]
+    fn expression_cache_skips_an_expression_larger_than_the_ceiling() {
+        let mut cache = ExprCache::new();
+        cache.max_bytes = 16;
+        let text = "a_very_long_expression_name + another_long_name";
+        let ast = Arc::new(parse_expr_ast(text).expect("parses"));
+        cache.insert(text, ast);
+        assert!(
+            cache.get(text).is_none(),
+            "an expression larger than the ceiling was cached"
+        );
+        assert_eq!(cache.bytes, 0);
+    }
+
+    /// A cache hit returns the same AST, and a miss returns nothing.
+    #[test]
+    fn expression_cache_serves_hits() {
+        let mut cache = ExprCache::new();
+        let text = "a + b";
+        let ast = Arc::new(parse_expr_ast(text).expect("parses"));
+        cache.insert(text, ast.clone());
+        let hit = cache.get(text).expect("hit");
+        assert!(Arc::ptr_eq(&hit, &ast));
+        assert!(cache.get("a + c").is_none());
+    }
 }
