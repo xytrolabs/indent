@@ -2919,6 +2919,13 @@ impl<'a> ExecContext<'a> {
     #[inline]
     fn give_args(&mut self, mut v: Vec<Value>) {
         v.clear();
+        // A buffer that once held a thousand arguments would otherwise keep that
+        // capacity for the life of the pool. `clear()` leaves the allocation in
+        // place, so an oversized one is shrunk back to a working size before it
+        // goes back.
+        if v.capacity() > 16 {
+            v.shrink_to(16);
+        }
         if self.call_args_pool.len() < Self::CALL_ARGS_POOL_MAX {
             self.call_args_pool.push(v);
         }
@@ -2967,24 +2974,27 @@ impl<'a> ExecContext<'a> {
 
     fn pop_frame(&mut self) {
         if let Some(mut frame) = self.frames.pop() {
-            // Values are dropped, names kept for reuse. A frame that once belonged
-            // to a 200-local function would otherwise hold the whole vector for the
-            // life of the pool (64 frames), so an oversized one is given back.
-            for entry in frame.vars.iter_mut().take(frame.used) {
+            // Every entry's value is dropped, not just the live ones. `used` is
+            // reset to 0 below, so the spare slots beyond it would otherwise keep
+            // the previous call's values alive for the life of the pool — a frame
+            // that once held a large list would hold it until the pool was
+            // dropped. Names are kept for reuse; only the values go.
+            for entry in frame.vars.iter_mut() {
                 entry.1 = Value::Empty;
             }
             frame.used = 0;
             frame.args.clear();
-            // `clear()` keeps the bucket array, so a frame that once belonged to
-            // a 200-local function would hold its slots for the life of the pool
-            // (64 frames). Give the memory back when a frame is wildly oversized
-            // for reuse — `shrink_to` rather than `shrink_to_fit` keeps a sensible
-            // working size, so the next small function does not realloc straight
-            // back into it. Measured cost of these two checks: below the noise
-            // floor (call_2arg ratio 1.033 without them, 1.039 with them, on a
-            // machine whose per-op noise is ~4%).
-            if frame.vars.capacity() > 32 {
-                frame.vars.shrink_to(32);
+            // `shrink_to` cannot reduce capacity below the vector's length, so an
+            // oversized frame has to be truncated first — otherwise a frame that
+            // once held 200 locals keeps all 200 slots for the life of the pool.
+            // Only wildly oversized frames are cut, and only down to 32: a function
+            // with a few dozen locals keeps its reusable slots, while a one-off
+            // 200-local frame gives the memory back.
+            if frame.vars.len() > 64 {
+                frame.vars.truncate(32);
+            }
+            if frame.vars.capacity() > 64 {
+                frame.vars.shrink_to(64);
             }
             if frame.args.capacity() > 16 {
                 frame.args.shrink_to(16);
@@ -7106,13 +7116,16 @@ fn vm_run(
                     }
                     VmInstr::StoreSlot(s) => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        values[*s as usize] = stack[sp].clone();
+                        // The operand is consumed: move it rather than cloning it.
+                        values[*s as usize] = std::mem::replace(&mut stack[sp], Value::Empty);
                         ip += 1;
                     }
                     VmInstr::Bin(op) => {
                         sp = sp.checked_sub(2).ok_or_else(vm_underflow)?;
-                        let a = stack[sp].clone();
-                        let b = stack[sp + 1].clone();
+                        // Both operands are consumed by the operation, so they are
+                        // moved out of the stack rather than cloned.
+                        let a = std::mem::replace(&mut stack[sp], Value::Empty);
+                        let b = std::mem::replace(&mut stack[sp + 1], Value::Empty);
                         // Two ints: the whole operator is decided here, with no
                         // string match, no operand copy for a method lookup and no
                         // possibility of user code running.
@@ -7152,7 +7165,7 @@ fn vm_run(
                     }
                     VmInstr::Unary(op) => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let v = stack[sp].clone();
+                        let v = std::mem::replace(&mut stack[sp], Value::Empty);
                         *stack.get_mut(sp).ok_or_else(|| vm_overflow())? =
                             apply_unary(op.as_str(), v)?;
                         sp += 1;
@@ -7180,7 +7193,12 @@ fn vm_run(
                     VmInstr::MakeList(n) => {
                         let n = *n as usize;
                         sp = sp.checked_sub(n).ok_or_else(vm_underflow)?;
-                        let items: Vec<Value> = stack[sp..sp + n].to_vec();
+                        // Move the elements out of the stack: they are consumed by
+                        // the list, and cloning them copied every element.
+                        let mut items: Vec<Value> = Vec::with_capacity(n);
+                        for i in 0..n {
+                            items.push(std::mem::replace(&mut stack[sp + i], Value::Empty));
+                        }
                         *stack.get_mut(sp).ok_or_else(|| vm_overflow())? = Value::List(items);
                         sp += 1;
                         ip += 1;
@@ -7190,8 +7208,9 @@ fn vm_run(
                         sp = sp.checked_sub(2 * n).ok_or_else(vm_underflow)?;
                         let mut out = SmallDict::with_capacity(n);
                         for pair in 0..n {
-                            let key = stack[sp + pair * 2].clone();
-                            let value = stack[sp + pair * 2 + 1].clone();
+                            let key = std::mem::replace(&mut stack[sp + pair * 2], Value::Empty);
+                            let value =
+                                std::mem::replace(&mut stack[sp + pair * 2 + 1], Value::Empty);
                             let key = match key {
                                 Value::StrShared(s) => s.into_string(),
                                 // The tree-walker's message for the same mistake.
@@ -7215,8 +7234,8 @@ fn vm_run(
                     }
                     VmInstr::Index => {
                         sp = sp.checked_sub(2).ok_or_else(vm_underflow)?;
-                        let target = stack[sp].clone();
-                        let index = stack[sp + 1].clone();
+                        let target = std::mem::replace(&mut stack[sp], Value::Empty);
+                        let index = std::mem::replace(&mut stack[sp + 1], Value::Empty);
                         // Only an Object can define `get_item`, and that is user
                         // code; everything else is a plain read.
                         let result = if matches!(target, Value::Object { .. }) {
@@ -7266,7 +7285,7 @@ fn vm_run(
                     }
                     VmInstr::Slice => {
                         sp = sp.checked_sub(4).ok_or_else(vm_underflow)?;
-                        let target = stack[sp].clone();
+                        let target = std::mem::replace(&mut stack[sp], Value::Empty);
                         let start = parse_optional_slice_bound(&stack[sp + 1], "slice start")?;
                         let end = parse_optional_slice_bound(&stack[sp + 2], "slice end")?;
                         let step = parse_slice_step_value(&stack[sp + 3])?;
@@ -7287,7 +7306,7 @@ fn vm_run(
                     }
                     VmInstr::MemberGet(field) => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let target = stack[sp].clone();
+                        let target = std::mem::replace(&mut stack[sp], Value::Empty);
                         *stack.get_mut(sp).ok_or_else(|| vm_overflow())? =
                             resolve_member_access_ref(&target, field)?;
                         sp += 1;
@@ -7302,10 +7321,10 @@ fn vm_run(
                     VmInstr::MethodCall { method, argc } => {
                         let n = *argc as usize;
                         sp = sp.checked_sub(n + 1).ok_or_else(vm_underflow)?;
-                        let receiver = stack[sp].clone();
-                        // The operand stack range *is* the argument slice: no vector
-                        // and no clones. `receiver` is cloned because the callee can
-                        // write it back to the slot this statement overwrites.
+                        // The receiver is consumed by the call, so it is moved out
+                        // rather than cloned. The argument range is borrowed as a
+                        // slice, which is allocation-free.
+                        let receiver = std::mem::replace(&mut stack[sp], Value::Empty);
                         let args = &stack[sp + 1..sp + 1 + n];
                         vm_flush_slots(prog, &mut values, ctx);
                         let result = invoke_method_on_value(receiver, method, args, ctx);
@@ -7352,8 +7371,8 @@ fn vm_run(
                     }
                     VmInstr::IndexStoreSlot { slot } => {
                         sp = sp.checked_sub(2).ok_or_else(vm_underflow)?;
-                        let value = stack[sp].clone();
-                        let index = stack[sp + 1].clone();
+                        let value = std::mem::replace(&mut stack[sp], Value::Empty);
+                        let index = std::mem::replace(&mut stack[sp + 1], Value::Empty);
                         // The rules and the messages of the tree-walker's indexed
                         // assignment, done where the container lives: filling a
                         // list element by element must not copy the list per write.
@@ -7402,7 +7421,7 @@ fn vm_run(
                         ty,
                     } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let v = stack[sp].clone();
+                        let v = std::mem::replace(&mut stack[sp], Value::Empty);
                         // The same coercion the tree-walker's `DefVar` applies.
                         values[*slot as usize] = coerce_type(*line, name, ty, v)?;
                         ip += 1;
@@ -7558,7 +7577,7 @@ fn vm_run(
                     }
                     VmInstr::AppendSlot { slot, callee } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let item = stack[sp].clone();
+                        let item = std::mem::replace(&mut stack[sp], Value::Empty);
                         let idx = *slot as usize;
                         match &mut values[idx] {
                             Value::ListShared(list) => append_items_into(list, item, callee)?,
@@ -7575,7 +7594,7 @@ fn vm_run(
                     }
                     VmInstr::ConcatSlot(slot) => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let rhs = stack[sp].clone();
+                        let rhs = std::mem::replace(&mut stack[sp], Value::Empty);
                         let idx = *slot as usize;
                         // Either operand being an `Object` means an operator method
                         // can run — user code, which needs the hand-over a call gets
@@ -7603,7 +7622,7 @@ fn vm_run(
                     }
                     VmInstr::AssignOpSlot { slot, op, line } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let rhs = stack[sp].clone();
+                        let rhs = std::mem::replace(&mut stack[sp], Value::Empty);
                         let idx = *slot as usize;
                         // Two ints: answered here, exactly as `Bin` answers them, so a
                         // compiled `total -= n` does not pay for a call into
@@ -7623,6 +7642,10 @@ fn vm_run(
                     }
                     VmInstr::Pop => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
+                        // Drop the value rather than leaving it in the stack slot:
+                        // a popped container would otherwise stay alive until the
+                        // slot was overwritten.
+                        stack[sp] = Value::Empty;
                         ip += 1;
                     }
                     VmInstr::PushFrame => {
@@ -7640,7 +7663,7 @@ fn vm_run(
                     }
                     VmInstr::CheckCount { slot } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let v = stack[sp].clone();
+                        let v = std::mem::replace(&mut stack[sp], Value::Empty);
                         let n = v.as_number().ok_or_else(|| {
                             format!(
                                 "Repeat count must be a number, got {}: {}",
@@ -7660,7 +7683,7 @@ fn vm_run(
                         generators,
                     } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        let v = stack[sp].clone();
+                        let v = std::mem::replace(&mut stack[sp], Value::Empty);
                         let list =
                             iterable_items_owned_typed(v, *generators).ok_or_else(|| msg.clone())?;
                         values[*items as usize] = Value::List(list);
@@ -7669,7 +7692,7 @@ fn vm_run(
                     }
                     VmInstr::Return { value, flag } => {
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
-                        values[*value as usize] = stack[sp].clone();
+                        values[*value as usize] = std::mem::replace(&mut stack[sp], Value::Empty);
                         values[*flag as usize] = Value::Bool(true);
                         // Only a function body emits this, and its stream runs exactly
                         // one pass, so leaving the instruction loop is leaving the
@@ -7823,6 +7846,12 @@ fn vm_run(
         _ => None,
     };
     values.clear();
+    // A program with a huge slot table would otherwise keep that allocation for
+    // the life of the pool. `clear()` leaves the capacity in place, so an
+    // oversized buffer is shrunk back to a working size before it goes back.
+    if values.capacity() > 64 {
+        values.shrink_to(64);
+    }
     if ctx.vm_values_pool.len() < 64 {
         ctx.vm_values_pool.push(values);
     }
