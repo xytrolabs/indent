@@ -3546,7 +3546,7 @@ fn try_inplace_container_concat(
             d.extend(r.into_inner());
             Value::DictShared(d)
         }
-        (lhs, rhs) => match eval_binary("+", lhs, rhs, ctx) {
+        (lhs, rhs) => match eval_binary(BinaryOp::Add, lhs, rhs, ctx) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         },
@@ -3940,7 +3940,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             d.extend(r.into_inner());
                             Value::DictShared(d)
                         }
-                        (container, rhs) => eval_binary("+", container, rhs, ctx)
+                        (container, rhs) => eval_binary(BinaryOp::Add, container, rhs, ctx)
                             .map_err(|e| format!("Line {}: {}", line, e))?,
                     };
                     ctx.set_var(name, out);
@@ -3949,7 +3949,9 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
             }
             let lhs = ctx.get_var(name)
                 .ok_or_else(|| format!("Line {}: variable '{}' is not defined", line, name))?;
-            let result = eval_binary(&op[..op.len()-1], lhs, rhs, ctx)
+            let result = BinaryOp::from_name(&op[..op.len()-1])
+                .ok_or_else(|| format!("Line {}: unsupported operator '{}'", line, op))?;
+            let result = eval_binary(result, lhs, rhs, ctx)
                 .map_err(|e| format!("Line {}: {}", line, e))?;
             assign_var_chain(name, result, ctx).map_err(|e| format!("Line {}: {}", line, e))?;
             Ok(Control::None)
@@ -6665,7 +6667,7 @@ fn vm_concat_slot(
             Ok(())
         }
         (lhs, rhs) => {
-            values[idx] = eval_binary("+", lhs, rhs, ctx)?;
+            values[idx] = eval_binary(BinaryOp::Add, lhs, rhs, ctx)?;
             Ok(())
         }
     }
@@ -7285,7 +7287,7 @@ fn vm_run(
                         if object_operand {
                             vm_flush_slots(prog, &mut values, ctx);
                         }
-                        let result = eval_binary(op.as_str(), a, b, ctx);
+                        let result = eval_binary(*op, a, b, ctx);
                         if object_operand {
                             vm_pull_slots(prog, &mut values, ctx);
                         }
@@ -7298,7 +7300,7 @@ fn vm_run(
                         sp = sp.checked_sub(1).ok_or_else(vm_underflow)?;
                         let v = std::mem::replace(&mut stack[sp], Value::Empty);
                         *stack.get_mut(sp).ok_or_else(|| vm_overflow())? =
-                            apply_unary(op.as_str(), v)?;
+                            apply_unary(*op, v)?;
                         sp += 1;
                         ip += 1;
                     }
@@ -7740,7 +7742,7 @@ fn vm_run(
                             // `vm_run` would otherwise store `Empty`).
                             let lhs = values[idx].clone();
                             vm_flush_slots(prog, &mut values, ctx);
-                            let result = eval_binary("+", lhs, rhs, ctx);
+                            let result = eval_binary(BinaryOp::Add, lhs, rhs, ctx);
                             vm_pull_slots(prog, &mut values, ctx);
                             // `x is x + y` assigns: the operator's result wins over
                             // anything the method did to the name itself, which is what
@@ -8015,7 +8017,7 @@ fn vm_assign_slot(
         // as the tree-walker leaves it.
         let lhs = values[idx].clone();
         vm_flush_slots(prog, values, ctx);
-        let result = eval_binary(op.as_str(), lhs, rhs, ctx);
+        let result = eval_binary(op, lhs, rhs, ctx);
         vm_pull_slots(prog, values, ctx);
         values[idx] = result.map_err(prefixed)?;
         return Ok(());
@@ -8028,7 +8030,7 @@ fn vm_assign_slot(
     // Everything else has no in-place form; the value is moved out (a move, so a
     // container is not copied) and put back.
     let lhs = std::mem::replace(&mut values[idx], Value::Empty);
-    values[idx] = eval_binary(op.as_str(), lhs, rhs, ctx).map_err(prefixed)?;
+    values[idx] = eval_binary(op, lhs, rhs, ctx).map_err(prefixed)?;
     Ok(())
 }
 
@@ -9383,23 +9385,22 @@ fn invoke_method_on_value(
 /// Shared with `eval_ast` so the compiled and tree-walking engines cannot drift:
 /// an unsupported operator or a wrong operand type has to report the same thing
 /// whichever engine ran the body.
-fn apply_unary(op: &str, v: Value) -> Result<Value, String> {
+fn apply_unary(op: UnaryOp, v: Value) -> Result<Value, String> {
     match op {
-        "-" => match v {
+        UnaryOp::Neg => match v {
             Value::Int(i) => Ok(Value::Int(-i)),
             Value::Float(f) => Ok(Value::Float(-f)),
             _ => Err(format!("Unary '-' expects a number but got {}: {}", v.type_name(), v)),
         },
-        "+" => match v {
+        UnaryOp::Pos => match v {
             Value::Int(_) | Value::Float(_) => Ok(v),
             _ => Err(format!("Unary '+' expects a number but got {}: {}", v.type_name(), v)),
         },
-        "not" => Ok(Value::Bool(!v.to_bool())),
-        "~" => match v {
+        UnaryOp::Not => Ok(Value::Bool(!v.to_bool())),
+        UnaryOp::BitNot => match v {
             Value::Int(i) => Ok(Value::Int(!i)),
             _ => Err(format!("Bitwise NOT '~' expects int, got {}: {}", v.type_name(), v)),
         },
-        _ => Err(format!("Unsupported unary operator '{op}'")),
     }
 }
 
@@ -17396,7 +17397,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
         }
         Expr::Unary { op, rhs } => {
             let v = eval_ast(rhs, ctx)?;
-            apply_unary(op.as_str(), v)
+            apply_unary(*op, v)
         }
         Expr::Binary { op, lhs, rhs } => {
             // Python-style short-circuit: for `and`/`or`, only evaluate the
@@ -17419,7 +17420,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             let a = eval_ast(lhs, ctx)?;
             let b = eval_ast(rhs, ctx)?;
-            eval_binary(op.as_str(), a, b, ctx)
+            eval_binary(*op, a, b, ctx)
         }
         Expr::Comprehension { kind, result_expr, key_expr, item_name, iterable, condition } => {
             let iter = eval_ast(iterable, ctx)?;
@@ -17944,7 +17945,7 @@ fn assign_slice_value(
     }
 }
 
-fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
+fn eval_binary(op: BinaryOp, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
     // Object special-method dispatch using natural-language names. If either
     // operand is an Object that defines the matching method, call it and use
     // its result instead of the built-in behavior.
@@ -17960,7 +17961,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
     // real one below.
     if matches!(&a, Value::Object { .. }) || matches!(&b, Value::Object { .. }) {
     match op {
-        "+" => {
+        BinaryOp::Add => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) = call_object_method_value(&a, "add", std::slice::from_ref(&b), ctx) {
                     return r;
@@ -17972,7 +17973,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "-" => {
+        BinaryOp::Sub => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&a, "subtract", std::slice::from_ref(&b), ctx)
@@ -17981,7 +17982,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "*" => {
+        BinaryOp::Mul => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&a, "multiply", std::slice::from_ref(&b), ctx)
@@ -17990,7 +17991,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "/" => {
+        BinaryOp::Div => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&a, "divide", std::slice::from_ref(&b), ctx)
@@ -17999,7 +18000,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "==" => {
+        BinaryOp::Eq => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&a, "equals", std::slice::from_ref(&b), ctx)
@@ -18015,7 +18016,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "!=" => {
+        BinaryOp::Ne => {
             if matches!(&a, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&a, "equals", std::slice::from_ref(&b), ctx)
@@ -18031,7 +18032,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "in" => {
+        BinaryOp::In => {
             if matches!(&b, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&b, "contains", std::slice::from_ref(&a), ctx)
@@ -18040,7 +18041,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 }
             }
         }
-        "not in" => {
+        BinaryOp::NotIn => {
             if matches!(&b, Value::Object { .. }) {
                 if let Some(r) =
                     call_object_method_value(&b, "contains", std::slice::from_ref(&a), ctx)
@@ -18054,7 +18055,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
     }
 
     match op {
-        "+" => {
+        BinaryOp::Add => {
             match (a, b) {
             // `wrapping_add`, like every other integer arm here (`-` already used
             // `wrapping_sub`): overflow wraps in a release build anyway, and saying
@@ -18110,11 +18111,11 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
             (a, b) => Err(format!("Cannot add {} and {} with '+'", a.type_name(), b.type_name())),
             }
         },
-        "-" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Sub => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             Some((x, y)) => Ok(Value::Int(x.wrapping_sub(y))),
             None => numeric_bin(a, b, |x, y| x - y),
         },
-        "*" => {
+        BinaryOp::Mul => {
             match (&a, &b) {
                 (Value::StrShared(s), Value::Int(n)) | (Value::Int(n), Value::StrShared(s)) => {
                     let count = if *n < 0 { 0 } else { *n as usize };
@@ -18137,7 +18138,7 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 _ => numeric_bin(a, b, |x, y| x * y),
             }
         },
-        "**" => match (&a, &b) {
+        BinaryOp::Pow => match (&a, &b) {
             (Value::Int(x), Value::Int(y)) if *y >= 0 && *y <= 62 => {
                 if let Some(res) = x.checked_pow(*y as u32) {
                     Ok(Value::Int(res))
@@ -18151,48 +18152,47 @@ fn eval_binary(op: &str, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> Resul
                 Ok(Value::Float(x.powf(y)))
             }
         },
-        "/" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Div => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             // Only exact integer divisions: `7 / 2` is 3.5, and the float path is
             // what decides that, so a non-exact quotient must fall through.
             Some((x, y)) if y != 0 && x % y == 0 => Ok(Value::Int(x / y)),
             _ => numeric_bin(a, b, |x, y| x / y),
         },
-        "%" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Rem => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             // `fmod` agrees with `%` for integer operands (both truncate toward
             // zero), but a zero divisor gives NaN on the float path — fall through.
             Some((x, y)) if y != 0 => Ok(Value::Int(x % y)),
             _ => numeric_bin(a, b, |x, y| x % y),
         },
-        "==" => Ok(Value::Bool(eq_values(&a, &b))),
-        "!=" => Ok(Value::Bool(!eq_values(&a, &b))),
-        ">" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Eq => Ok(Value::Bool(eq_values(&a, &b))),
+        BinaryOp::Ne => Ok(Value::Bool(!eq_values(&a, &b))),
+        BinaryOp::Gt => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             Some((x, y)) => Ok(Value::Bool(x > y)),
             None => cmp_bin(a, b, |x, y| x > y),
         },
-        ">=" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Ge => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             Some((x, y)) => Ok(Value::Bool(x >= y)),
             None => cmp_bin(a, b, |x, y| x >= y),
         },
-        "<" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Lt => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             Some((x, y)) => Ok(Value::Bool(x < y)),
             None => cmp_bin(a, b, |x, y| x < y),
         },
-        "<=" => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
+        BinaryOp::Le => match exact_int_pair(&a, &b, EXACT_INT_MAG) {
             Some((x, y)) => Ok(Value::Bool(x <= y)),
             None => cmp_bin(a, b, |x, y| x <= y),
         },
-        "in" => Ok(Value::Bool(contains_value(&b, &a)?)),
-        "not in" => Ok(Value::Bool(!contains_value(&b, &a)?)),
-        "is" => Ok(Value::Bool(is_identity_equal(&a, &b))),
-        "is not" => Ok(Value::Bool(!is_identity_equal(&a, &b))),
-        "and" => Ok(Value::Bool(a.to_bool() && b.to_bool())),
-        "or" => Ok(Value::Bool(a.to_bool() || b.to_bool())),
-        "|" => bitwise_int_bin(a, b, |x, y| x | y),
-        "&" => bitwise_int_bin(a, b, |x, y| x & y),
-        "^" => bitwise_int_bin(a, b, |x, y| x ^ y),
-        "<<" => bitwise_int_bin(a, b, |x, y| x << y),
-        ">>" => bitwise_int_bin(a, b, |x, y| x >> y),
-        _ => Err(format!("Unsupported operator '{}' for {} and {}", op, a.type_name(), b.type_name())),
+        BinaryOp::In => Ok(Value::Bool(contains_value(&b, &a)?)),
+        BinaryOp::NotIn => Ok(Value::Bool(!contains_value(&b, &a)?)),
+        BinaryOp::Is => Ok(Value::Bool(is_identity_equal(&a, &b))),
+        BinaryOp::IsNot => Ok(Value::Bool(!is_identity_equal(&a, &b))),
+        BinaryOp::And => Ok(Value::Bool(a.to_bool() && b.to_bool())),
+        BinaryOp::Or => Ok(Value::Bool(a.to_bool() || b.to_bool())),
+        BinaryOp::BitOr => bitwise_int_bin(a, b, |x, y| x | y),
+        BinaryOp::BitAnd => bitwise_int_bin(a, b, |x, y| x & y),
+        BinaryOp::BitXor => bitwise_int_bin(a, b, |x, y| x ^ y),
+        BinaryOp::Shl => bitwise_int_bin(a, b, |x, y| x << y),
+        BinaryOp::Shr => bitwise_int_bin(a, b, |x, y| x >> y),
     }
 }
 
