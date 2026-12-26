@@ -735,6 +735,117 @@ struct FunctionDef {
     /// properties never change, and the call path used to re-check them on every
     /// invocation.
     plain_params: bool,
+    /// A pre-resolved body for the commonest small-function shape — a single
+    /// `give` over parameters and literals. `None` means the body needs the
+    /// general path.
+    plan: Option<FastBody>,
+}
+
+/// A function body reduced to a plan over its parameters.
+///
+/// `fun two a b` / `give a + b` is the canonical small function and what the call
+/// benchmarks measure. Running it through the general path costs a frame push and
+/// pop, a `resumed_body` VM check, an `exec_block`/`exec_stmt` dispatch, an
+/// expression-memo probe and a name lookup per operand — about 50 ns of machinery
+/// for one addition. The plan resolves each parameter to its index once, when the
+/// function is defined, so a call is: evaluate the arguments, walk the plan,
+/// return.
+#[derive(Debug, Clone)]
+struct FastBody {
+    line: usize,
+    expr: Plan,
+}
+
+#[derive(Debug, Clone)]
+enum Plan {
+    Param(u16),
+    Const(Value),
+    Bin(BinaryOp, Box<Plan>, Box<Plan>),
+    Unary(UnaryOp, Box<Plan>),
+}
+
+/// Build the plan for a body that is exactly one `give` over parameters and
+/// literals, or `None` for anything else.
+fn build_plan(
+    params: &[FunctionParam],
+    body: &[Stmt],
+    is_generator: bool,
+    return_type: &Option<String>,
+) -> Option<FastBody> {
+    if is_generator || return_type.is_some() || !params_are_plain(params) {
+        return None;
+    }
+    if body.len() != 1 {
+        return None;
+    }
+    let Stmt::Give { expr, line } = &body[0] else {
+        return None;
+    };
+    let ast = parse_expr_ast(expr).ok()?;
+    Some(FastBody {
+        line: *line,
+        expr: plan_from_expr(&ast, params)?,
+    })
+}
+
+fn plan_from_expr(e: &Expr, params: &[FunctionParam]) -> Option<Plan> {
+    match e {
+        Expr::Int(v) => Some(Plan::Const(Value::Int(*v))),
+        Expr::Float(v) => Some(Plan::Const(Value::Float(*v))),
+        Expr::Bool(v) => Some(Plan::Const(Value::Bool(*v))),
+        Expr::Empty => Some(Plan::Const(Value::Empty)),
+        Expr::Str(s) => {
+            // A `%` placeholder is interpolated at run time, which needs the
+            // scope; the plan has no scope.
+            if s.contains('%') {
+                return None;
+            }
+            Some(Plan::Const(Value::StrShared(s.clone())))
+        }
+        Expr::Var(parts) if parts.len() == 1 => {
+            let idx = params.iter().position(|p| p.name == parts[0])?;
+            Some(Plan::Param(idx as u16))
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            // `and`/`or` short-circuit, which the plan walk does not do.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                return None;
+            }
+            Some(Plan::Bin(
+                *op,
+                Box::new(plan_from_expr(lhs, params)?),
+                Box::new(plan_from_expr(rhs, params)?),
+            ))
+        }
+        Expr::Unary { op, rhs } => Some(Plan::Unary(*op, Box::new(plan_from_expr(rhs, params)?))),
+        _ => None,
+    }
+}
+
+fn eval_plan(plan: &Plan, args: &[Value], ctx: &mut ExecContext<'_>) -> Result<Value, String> {
+    match plan {
+        Plan::Param(i) => Ok(args[*i as usize].clone()),
+        Plan::Const(v) => Ok(v.clone()),
+        Plan::Unary(op, rhs) => {
+            let v = eval_plan(rhs, args, ctx)?;
+            apply_unary(*op, v)
+        }
+        Plan::Bin(op, lhs, rhs) => {
+            let a = eval_plan(lhs, args, ctx)?;
+            let b = eval_plan(rhs, args, ctx)?;
+            if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                if let Some(v) = op.int_fast(*x, *y) {
+                    return Ok(v);
+                }
+            }
+            if let (Value::Float(x), Value::Float(y)) = (&a, &b) {
+                if let Some(v) = op.float_fast(*x, *y) {
+                    return Ok(v);
+                }
+            }
+            eval_binary(*op, a, b, ctx)
+        }
+    }
 }
 
 /// Whether `params` are all plain positional parameters.
@@ -3998,6 +4109,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             externals: OnceLock::new(),
                             uses_args: OnceLock::new(),
                             plain_params: params_are_plain(params),
+                            plan: build_plan(params, body, stmts_contain_yield(body), &None),
                         }),
                     );
                 }
@@ -4187,6 +4299,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                 externals: OnceLock::new(),
                 uses_args: OnceLock::new(),
                 plain_params: params_are_plain(params),
+                plan: build_plan(params, body, *is_generator, return_type),
             });
             Arc::make_mut(&mut ctx.rt.funcs).insert(name.clone(), f.clone());
             Arc::make_mut(&mut ctx.rt.callables).insert(name.clone(), Callable::Local(f));
@@ -9800,6 +9913,22 @@ fn invoke_function(
     named: &HashMap<String, Value>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value, String> {
+    // Fast path: a body that is a single `give` over its parameters and literals.
+    // No frame, no VM check, no statement dispatch, no expression memo — the plan
+    // already resolved every name to a parameter index. Such a body cannot call
+    // anything, so it cannot recurse and needs no depth check either.
+    if let Some(plan) = &f.plan {
+        if named.is_empty()
+            && positional.len() == f.params.len()
+            // An `Object` operand can run an operator method, which is user code
+            // that would see the caller's frames instead of this call's. The plan
+            // has no frame, so those calls take the general path.
+            && !positional.iter().any(|v| matches!(v, Value::Object { .. }))
+        {
+            return eval_plan(&plan.expr, positional, ctx)
+                .map_err(|e| format!("Line {}: {}", plan.line, e));
+        }
+    }
     ctx.push_frame();
     // Recursion used to end the process (`fatal runtime error: stack overflow`)
     // rather than the program, so every call reports its depth before running.
