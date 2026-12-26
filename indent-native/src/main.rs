@@ -730,6 +730,18 @@ struct FunctionDef {
     /// neither names them nor calls anything cannot read them, so the per-call
     /// binding of `frame.args` is skipped.
     uses_args: OnceLock<bool>,
+    /// Whether every parameter is a plain positional one — no varargs, no declared
+    /// type, no default. Computed once when the function is defined: these
+    /// properties never change, and the call path used to re-check them on every
+    /// invocation.
+    plain_params: bool,
+}
+
+/// Whether `params` are all plain positional parameters.
+fn params_are_plain(params: &[FunctionParam]) -> bool {
+    params
+        .iter()
+        .all(|p| !p.is_varargs && p.ty.is_none() && p.default_value.is_none())
 }
 
 // ---- Classes (OOP) ----
@@ -3164,6 +3176,10 @@ impl<'a> ExecContext<'a> {
             // the previous call's values alive for the life of the pool — a frame
             // that once held a large list would hold it until the pool was
             // dropped. Names are kept for reuse; only the values go.
+            //
+            // The whole vector is walked, not just `..used`: a frame that once
+            // held more locals than the current call uses has values in the spare
+            // slots, and those are exactly the ones that would leak.
             for entry in frame.vars.iter_mut() {
                 entry.1 = Value::Empty;
             }
@@ -3926,6 +3942,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             compiled: OnceLock::new(),
                             externals: OnceLock::new(),
                             uses_args: OnceLock::new(),
+                            plain_params: params_are_plain(params),
                         }),
                     );
                 }
@@ -4092,6 +4109,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                 compiled: OnceLock::new(),
                 externals: OnceLock::new(),
                 uses_args: OnceLock::new(),
+                plain_params: params_are_plain(params),
             });
             Arc::make_mut(&mut ctx.rt.funcs).insert(name.clone(), f.clone());
             Arc::make_mut(&mut ctx.rt.callables).insert(name.clone(), Callable::Local(f));
@@ -9721,9 +9739,7 @@ fn invoke_function(
         // straight into the frame.
         let plain = named.is_empty()
             && positional.len() == f.params.len()
-            && f.params
-                .iter()
-                .all(|p| !p.is_varargs && p.ty.is_none() && p.default_value.is_none());
+            && f.plain_params;
         if plain {
             if let Some(frame) = ctx.frames.last_mut() {
                 for (param, value) in f.params.iter().zip(positional.iter()) {
@@ -9818,44 +9834,55 @@ fn invoke_function(
         ctx.define_local(k, v.clone());
     }
 
-    let output = if f.is_generator {
-        // Generator: run the body once, collecting every `yield` into a list,
-        // then wrap them in a Generator value that `for` can iterate.
-        ctx.collect_yields = true;
-        ctx.yielded_values = Vec::new();
-        let _ = exec_block(&f.body, ctx)?;
-        ctx.collect_yields = false;
-        let values = std::mem::take(&mut ctx.yielded_values);
-        let mut g = HashMap::new();
-        g.insert("__generator__".to_string(), Value::Bool(true));
-        g.insert("__gen_values__".to_string(), Value::List(values));
-        Ok(Value::Dict(g.into()))
-    } else {
-        match resumed_body(f, ctx)? {
-            Control::Return(v) => {
-                if let Some(rt) = &f.return_type {
-                    let checked = coerce_type(0, "return", rt, v)
-                        .map_err(|_| format!("Return value does not match declared type '{}'", rt))?;
-                    Ok(checked)
-                } else {
-                    Ok(v)
+    let output = (|| -> Result<Value, String> {
+        if f.is_generator {
+            // Generator: run the body once, collecting every `yield` into a list,
+            // then wrap them in a Generator value that `for` can iterate.
+            ctx.collect_yields = true;
+            ctx.yielded_values = Vec::new();
+            let body_result = exec_block(&f.body, ctx);
+            // Restore the flag even when the body failed: leaving it set would
+            // make the next `yield` in an unrelated function collect instead of
+            // returning.
+            ctx.collect_yields = false;
+            let values = std::mem::take(&mut ctx.yielded_values);
+            body_result?;
+            let mut g = HashMap::new();
+            g.insert("__generator__".to_string(), Value::Bool(true));
+            g.insert("__gen_values__".to_string(), Value::List(values));
+            Ok(Value::Dict(g.into()))
+        } else {
+            match resumed_body(f, ctx)? {
+                Control::Return(v) => {
+                    if let Some(rt) = &f.return_type {
+                        let checked = coerce_type(0, "return", rt, v)
+                            .map_err(|_| format!("Return value does not match declared type '{}'", rt))?;
+                        Ok(checked)
+                    } else {
+                        Ok(v)
+                    }
                 }
-            }
-            Control::None => {
-                if f.return_type.is_some() {
-                    Err("Function declares a return type but no Give statement returned a value".to_string())
-                } else {
-                    Ok(Value::Empty)
+                Control::None => {
+                    if f.return_type.is_some() {
+                        Err("Function declares a return type but no Give statement returned a value".to_string())
+                    } else {
+                        Ok(Value::Empty)
+                    }
                 }
+                Control::Yield(v) => {
+                    // Single yield in non-generator function wraps in list
+                    Ok(Value::List(vec![v]))
+                }
+                _ => Err("STOP/NEXT/RESET cannot be used outside a loop".to_string()),
             }
-            Control::Yield(v) => {
-                // Single yield in non-generator function wraps in list
-                Ok(Value::List(vec![v]))
-            }
-            _ => Err("STOP/NEXT/RESET cannot be used outside a loop".to_string()),
         }
-    };
+    })();
 
+    // The frame is popped on every path, including a body that failed. A `?`
+    // inside the closure above used to return straight out of `invoke_function`,
+    // leaving the frame — and every local it held — on the stack: a variable
+    // declared in a function that raised stayed visible to the caller, and the
+    // frame was never returned to the pool.
     ctx.pop_frame();
     output
 }
@@ -17538,7 +17565,9 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             };
             match kind.as_str() {
                 "list" => {
-                    let mut out = Vec::new();
+                    // The iterable's length is known, so the output can be sized
+                    // once instead of growing 0 -> 4 -> 8 -> …
+                    let mut out = Vec::with_capacity(items.len());
                     for item in &items {
                         ctx.push_frame();
                         ctx.define_local(item_name, item.clone());
@@ -17555,7 +17584,11 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
                     Ok(Value::List(out))
                 }
                 "dict" => {
-                    let mut out = HashMap::new();
+                    // Built straight into the representation it will be stored in,
+                    // with the final size known: the old path built a `HashMap`
+                    // (allocating a table) and then converted it to a `SmallDict`
+                    // (allocating again).
+                    let mut out = SmallDict::with_capacity(items.len());
                     for item in &items {
                         ctx.push_frame();
                         ctx.define_local(item_name, item.clone());
@@ -17571,7 +17604,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
                         }
                         ctx.pop_frame();
                     }
-                    Ok(Value::Dict(out.into()))
+                    Ok(Value::Dict(out))
                 }
                 _ => Err("Unknown comprehension kind".to_string()),
             }
