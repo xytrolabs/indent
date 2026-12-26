@@ -24835,4 +24835,65 @@ if len(s) == 2
         assert!(Arc::ptr_eq(&hit, &ast));
         assert!(cache.get("a + c").is_none());
     }
+
+    /// A function that fails must still pop its frame.
+    ///
+    /// `invoke_function` used to `?` straight out of the body on an error, before
+    /// `ctx.pop_frame()`. The frame stayed on the stack, so a local declared in the
+    /// failed function was visible to the caller afterwards — and the frame was
+    /// never returned to the pool.
+    #[test]
+    fn a_failed_call_pops_its_frame() {
+        let src = r#"
+fun boom
+    var leaked = 42
+    flag "oops"
+
+do:
+    boom()
+catch as e:
+    say "caught"
+"#;
+        let lines = preprocess(src).expect("preprocesses");
+        let program = Parser::new(lines).parse().expect("program parses");
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+        exec_block(&program, &mut ctx).expect("program executes");
+
+        assert!(
+            ctx.get_var("leaked").is_none(),
+            "a local from a failed call leaked into the caller's scope"
+        );
+        assert_eq!(
+            ctx.frames.len(),
+            0,
+            "a failed call left its frame on the stack"
+        );
+    }
+
+    /// A generator body that fails must restore `collect_yields`.
+    #[test]
+    fn a_failed_generator_restores_collect_yields() {
+        let src = r#"
+fun gen
+    yield 1
+    flag "oops"
+
+do:
+    gen()
+catch as e:
+    say "caught"
+"#;
+        let lines = preprocess(src).expect("preprocesses");
+        let program = Parser::new(lines).parse().expect("program parses");
+        let mut rt = Runtime::new(PathBuf::from("."));
+        let mut ctx = ExecContext::new(&mut rt);
+        exec_block(&program, &mut ctx).expect("program executes");
+
+        assert!(
+            !ctx.collect_yields,
+            "a failed generator left collect_yields set"
+        );
+        assert_eq!(ctx.frames.len(), 0, "a failed generator left its frame");
+    }
 }
