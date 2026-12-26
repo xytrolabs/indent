@@ -9163,22 +9163,33 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
     // User-defined and imported functions take precedence over builtins
     // (Python-style shadowing), so std library functions like `Upper` or
     // `Append` are not hidden by case-insensitive builtin lookup.
-    if let Ok(callable) = resolve_callable(callee, ctx) {
-        // An `async fun` call returns a future: schedule it on a background thread.
-        if !ctx.rt.async_funcs.is_empty()
-            && ctx.rt.async_funcs.contains(callee)
-            && matches!(callable, Callable::Local(_))
-        {
-            let task_args: Vec<Value> = positional.to_vec();
-            return spawn_task_builtin(callee, &task_args, ctx);
-        }
-        return match callable {
-            Callable::Local(f) => invoke_function(&f, &positional, &named, ctx),
-            Callable::External { module, name } => {
-                invoke_external_function(module, &name, &positional, &named, ctx)
+    //
+    // `resolve_callable` builds an error `String` when it finds nothing, and a
+    // builtin call finds nothing every time: `string(i)` and `int(s)` are the
+    // hottest builtins in the language and each one was allocating a message it
+    // threw away. With no module scope, no imported modules and no entry under
+    // this name, the lookup can only fail, so it is skipped.
+    let shadowed = !ctx.module_scope.is_empty()
+        || !ctx.rt.modules.is_empty()
+        || ctx.rt.callables.contains_key(callee);
+    if shadowed {
+        if let Ok(callable) = resolve_callable(callee, ctx) {
+            // An `async fun` call returns a future: schedule it on a background thread.
+            if !ctx.rt.async_funcs.is_empty()
+                && ctx.rt.async_funcs.contains(callee)
+                && matches!(callable, Callable::Local(_))
+            {
+                let task_args: Vec<Value> = positional.to_vec();
+                return spawn_task_builtin(callee, &task_args, ctx);
             }
-            Callable::Builtin(name) => invoke_builtin_callable(&name, &positional, &named),
-        };
+            return match callable {
+                Callable::Local(f) => invoke_function(&f, &positional, &named, ctx),
+                Callable::External { module, name } => {
+                    invoke_external_function(module, &name, &positional, &named, ctx)
+                }
+                Callable::Builtin(name) => invoke_builtin_callable(&name, &positional, &named),
+            };
+        }
     }
 
     if named.is_empty() {
@@ -10251,22 +10262,33 @@ fn invoke_callable_values(
     // (Python-style shadowing) — must match exec_call_inner so expression-level
     // calls to module functions (e.g. `Count(items)` inside a module) are not
     // shadowed by case-insensitive builtin lookup.
-    if let Ok(callable) = resolve_callable(callee, ctx) {
-        // An `async fun` call returns a future: schedule it on a background thread.
-        if !ctx.rt.async_funcs.is_empty()
-            && ctx.rt.async_funcs.contains(callee)
-            && matches!(callable, Callable::Local(_))
-        {
-            let task_args: Vec<Value> = positional.to_vec();
-            return spawn_task_builtin(callee, &task_args, ctx);
-        }
-        return match callable {
-            Callable::Local(f) => invoke_function(&f, &positional, &HashMap::new(), ctx),
-            Callable::External { module, name } => {
-                invoke_external_function(module, &name, &positional, &HashMap::new(), ctx)
+    //
+    // See `exec_call_inner`: a builtin call cannot be shadowed when there is no
+    // module scope, no imported modules and no entry under this name, and
+    // `resolve_callable` would only build an error `String` for it.
+    let shadowed = !ctx.module_scope.is_empty()
+        || !ctx.rt.modules.is_empty()
+        || ctx.rt.callables.contains_key(callee);
+    if shadowed {
+        if let Ok(callable) = resolve_callable(callee, ctx) {
+            // An `async fun` call returns a future: schedule it on a background thread.
+            if !ctx.rt.async_funcs.is_empty()
+                && ctx.rt.async_funcs.contains(callee)
+                && matches!(callable, Callable::Local(_))
+            {
+                let task_args: Vec<Value> = positional.to_vec();
+                return spawn_task_builtin(callee, &task_args, ctx);
             }
-            Callable::Builtin(name) => invoke_builtin_callable(&name, &positional, &HashMap::new()),
-        };
+            return match callable {
+                Callable::Local(f) => invoke_function(&f, &positional, &HashMap::new(), ctx),
+                Callable::External { module, name } => {
+                    invoke_external_function(module, &name, &positional, &HashMap::new(), ctx)
+                }
+                Callable::Builtin(name) => {
+                    invoke_builtin_callable(&name, &positional, &HashMap::new())
+                }
+            };
+        }
     }
 
     if let Some(result) = invoke_builtin(callee, &positional) {
