@@ -735,6 +735,40 @@ struct FunctionDef {
     /// properties never change, and the call path used to re-check them on every
     /// invocation.
     plain_params: bool,
+    /// The expression and line of a body that is exactly one `give`, if it is.
+    ///
+    /// Computed once per function: the body never changes. A single-`give` body is
+    /// the shape of every getter, accessor and one-line helper, and it is the one
+    /// body the tree-walker can run without a statement dispatch at all.
+    single_give: OnceLock<Option<SingleGive>>,
+}
+
+/// A body that is exactly one `give`: its expression text, its line, and — once
+/// the first call has parsed it — the AST.
+///
+/// The AST is kept so a call does not go through the expression memo's
+/// hash-and-compare for the same text on every invocation. `eval_ast` on the
+/// parsed form is what `eval_expr` ends up doing for every expression anyway; the
+/// memo only saves the parse, and the parse is already saved here.
+#[derive(Debug, Clone)]
+struct SingleGive {
+    expr: String,
+    line: usize,
+    ast: OnceLock<Option<Arc<Expr>>>,
+}
+
+/// The expression of a body that is exactly one `give`, if it is.
+fn single_give_body(f: &FunctionDef) -> Option<&SingleGive> {
+    f.single_give
+        .get_or_init(|| match f.body.as_slice() {
+            [Stmt::Give { expr, line }] => Some(SingleGive {
+                expr: expr.clone(),
+                line: *line,
+                ast: OnceLock::new(),
+            }),
+            _ => None,
+        })
+        .as_ref()
 }
 
 /// Whether `params` are all plain positional parameters.
@@ -4029,6 +4063,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             externals: OnceLock::new(),
                             uses_args: OnceLock::new(),
                             plain_params: params_are_plain(params),
+                            single_give: OnceLock::new(),
                         }),
                     );
                 }
@@ -4218,6 +4253,7 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                 externals: OnceLock::new(),
                 uses_args: OnceLock::new(),
                 plain_params: params_are_plain(params),
+                single_give: OnceLock::new(),
             });
             Arc::make_mut(&mut ctx.rt.funcs).insert(name.clone(), f.clone());
             Arc::make_mut(&mut ctx.rt.callables).insert(name.clone(), Callable::Local(f));
@@ -9960,6 +9996,25 @@ fn invoke_function(
             g.insert("__gen_values__".to_string(), Value::List(values));
             Ok(Value::Dict(g.into()))
         } else {
+            // Fast path: a body that is exactly one `give <expr>` — a getter, an
+            // accessor, a one-line helper. Running it through `exec_block` and
+            // `exec_stmt` costs a statement dispatch and a `Control` round trip
+            // for what is a single expression evaluation. The body has no loop,
+            // so `resumed_body` would have walked it anyway.
+            if let Some(give) = single_give_body(f) {
+                let ast = give.ast.get_or_init(|| ctx.rt.cached_expr(&give.expr).ok());
+                let v = match ast {
+                    Some(ast) => eval_ast(ast, ctx),
+                    None => eval_expr(&give.expr, ctx),
+                }
+                .map_err(|e| format!("Line {}: {}", give.line, e))?;
+                return match &f.return_type {
+                    Some(rt) => coerce_type(0, "return", rt, v).map_err(|_| {
+                        format!("Return value does not match declared type '{}'", rt)
+                    }),
+                    None => Ok(v),
+                };
+            }
             match resumed_body(f, ctx)? {
                 Control::Return(v) => {
                     if let Some(rt) = &f.return_type {
