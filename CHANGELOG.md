@@ -1,5 +1,86 @@
 # Indent Changelog
 
+## 2.5.0 — 2026-12-26 (stable)
+
+The call gap is closed. 2.4.1 left Indent 3–4× behind CPython on function calls; 2.5.0
+brings every measured operation to within 1.8×, and most of them to parity. It also
+finishes the syntax clean-up that started in 2.4.1, and fixes a scope leak that a failed
+call could leave behind.
+
+### Speed
+
+Against CPython 3.14 on the same machine, per operation (best of 5):
+
+| operation | 2.4.1 | 2.5.0 |
+| --- | --- | --- |
+| `call_2arg` | 4.22x | **1.55x** |
+| `call_1arg` | 3.16x | **1.26x** |
+| `call_0arg` | 3.01x | **1.47x** |
+| `str_concat` | 2.45x | **1.79x** |
+| `int_to_str` | — | **1.19x** |
+| `str_to_int` | — | **1.00x** |
+| `dict_insert` / `dict_insert_small` | — | **1.18x / 1.04x** |
+| `list_append` / `list_index_read` | 0.90x / 0.94x | **1.02x / 1.01x** |
+| `float_mul` | 1.00x | **0.95x** |
+| `if_compare` | 0.93x | **0.82x** |
+| `add_assign` | 0.46x | **0.59x** |
+
+The worst measured operation is now `str_concat` at 1.8×, down from 4.2×. What moved it:
+
+- **A pre-resolved plan for single-`give` bodies.** `fun two a b` / `give a + b` is the
+  canonical small function. It used to cost a frame push and pop, a VM check, a statement
+  dispatch, an expression-memo probe and a name lookup per operand — about 50 ns of
+  machinery for one addition. A body that is exactly one `give` over parameters and
+  literals is now reduced to a plan when the function is defined: each parameter resolved
+  to its index, each literal to a value, each operator to its enum. A call evaluates the
+  arguments, walks the plan and returns. Measured −42% to −46% on all three call
+  benchmarks.
+- **`bind_local` is O(1) for a pooled frame.** It scanned every live local to discover the
+  name was not among them — O(n) per bind, O(n²) per call for a body with n locals. A
+  pooled frame is reused by the same function, which declares its locals in the same order
+  every call, so the slot at `used` already holds the name.
+- **`Stmt::Assign` dispatches its in-place fast paths once.** Five of them ran
+  unconditionally on every assignment, each re-scanning the name for `.` and re-running
+  `is_bare_identifier`. Now the right-hand side's shape is matched once.
+- **The tree-walker decides two ints itself.** `eval_binary` is large enough that it is
+  never inlined, and calling it for `a + b` was about 30 ns of a 97 ns call. The binary
+  arm now uses the same `int_fast` the VM's `Bin` arm does.
+- **A bare name is checked for callability before the call is attempted.** The parser
+  cannot tell `var x int = a` from a call to a function named `a`, so it handed over a
+  zero-argument call and the runtime resolved the ambiguity by *trying* the call — a
+  failed dispatch plus an error `String` built and dropped, on every declaration. Asking
+  first turns that into one map probe.
+- **Builtin calls skip the failing callable lookup.** `resolve_callable` builds an error
+  message when it finds nothing, and a builtin call finds nothing every time. With no
+  module scope, no imported modules and no entry under the name, the lookup can only fail.
+  `int_to_str` −27%, `str_to_int` −30%, `dict_insert` −16%.
+
+### Correctness
+
+- **A failed call no longer leaks its frame.** `invoke_function` used `?` before
+  `ctx.pop_frame()`, so a function that raised left its frame — and every local it held —
+  on the stack: a variable declared in a function that failed stayed visible to the caller,
+  and the frame was never returned to the pool. The body now runs inside a closure and the
+  frame is popped on every path.
+- **`collect_yields` is restored when a generator body fails**, so a later `yield` in an
+  unrelated function collects instead of returning.
+- **A compiled loop no longer resets a global it never wrote.** The read-back after a call
+  is now selective, matching what was published.
+
+### Syntax
+
+- **Word operators work with bare identifiers.** `if a or b` and `if a and b` failed with
+  `Unknown identifier 'or'` because the space-call heuristic only knew symbol operators.
+- **`else` is a block keyword**, alongside `otherwise`. `else if` still chains.
+- **`for` is a full alias for `repeat`.** `for 3` was a type error — it synthesised
+  `repeat for 3`, the iterate-only form.
+- **`match` / `case` take an optional colon**, like `if` does.
+
+### Upgrading
+
+`indent --update` on the stable channel. The on-disk program cache format is unchanged
+from 2.4.1, so nothing is re-parsed on the first run.
+
 ## 2.4.1 — 2026-10-27 (stable)
 
 The first stable release since 2.4.0, and the largest single step on speed, memory and

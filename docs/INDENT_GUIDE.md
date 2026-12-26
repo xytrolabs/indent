@@ -89,7 +89,7 @@ cargo build --release
 ### Verifying the install
 
 ```bash
-indent --version     # e.g. "indent 2.4.0 (stable)"
+indent --version     # e.g. "indent 2.5.0 (stable)"
 indent repl          # opens an interactive prompt; type quit to leave
 ```
 
@@ -1437,7 +1437,7 @@ Indent ships two channels from the same pipeline and the same gates:
 
 - **stable** (the default) — released versions; this is what
   `releases/latest` resolves to.
-- **exp** — tagged prereleases such as `v2.4.1-exp.1`, published as GitHub
+- **exp** — tagged prereleases such as `v2.5.0-exp.1`, published as GitHub
   *prereleases* so an existing stable install is never moved onto an
   experimental build by accident.
 
@@ -1459,7 +1459,7 @@ The choice is recorded beside the binary (`$INDENT_HOME/channel`), so
 channel file and reads as **stable**. Inside an active nest, the channel is the
 nest's own, not the global install's.
 
-> ⚠️ `indent --version` includes the channel — `indent 2.4.0 (stable)`. If a
+> ⚠️ `indent --version` includes the channel — `indent 2.5.0 (stable)`. If a
 > script parses the version out of that line, take the **first** word.
 
 ### Hot reload — `indent --watch`

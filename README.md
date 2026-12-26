@@ -1,4 +1,4 @@
-# Indent Language (.idnt) v2.4.0
+# Indent Language (.idnt) v2.5.0
 
 Indent is a simple, readable programming language. No braces, no parentheses, no symbols — just clean, indented code. Designed to be easy to learn while powerful enough for real work.
 
@@ -7,6 +7,36 @@ var name = ask "What is your name? "
 say "Hello " + name + "!"
 ```
 
+> ## ⚡ Indent 2.5.0 — the call gap is closed
+>
+> 2.4.1 left Indent 3–4× behind CPython on function calls. 2.5.0 brings every
+> measured operation to within 1.8×, and most of them to parity:
+>
+> | operation | 2.4.1 | **2.5.0** |
+> |---|---|---|
+> | `call_2arg` | 4.22× | **1.55×** |
+> | `call_1arg` | 3.16× | **1.26×** |
+> | `call_0arg` | 3.01× | **1.47×** |
+> | `str_concat` | 2.45× | **1.79×** |
+> | `int_to_str` / `str_to_int` | — | **1.19× / 1.00×** |
+> | `dict_insert` / `dict_insert_small` | — | **1.18× / 1.04×** |
+> | `list_append` / `list_index_read` | 0.90× / 0.94× | **1.02× / 1.01×** |
+> | `float_mul` | 1.00× | **0.95×** |
+> | `if_compare` | 0.93× | **0.82×** |
+> | `add_assign` | 0.46× | **0.59×** |
+>
+> A body that is exactly one `give` over parameters and literals is now reduced to
+> a plan when the function is defined, so a call evaluates its arguments, walks the
+> plan and returns — no frame, no VM check, no statement dispatch, no name lookup.
+> `bind_local` is O(1) for a pooled frame, `Stmt::Assign` dispatches its in-place
+> fast paths once, and builtin calls skip a callable lookup that could only fail.
+>
+> Also in 2.5.0: a failed call no longer leaks its frame, `if a or b` works with
+> bare identifiers, `else` is a block keyword, `for` is a full alias for `repeat`,
+> and `match`/`case` take an optional colon.
+>
+> See [`CHANGELOG.md`](CHANGELOG.md) for the full notes.
+>
 > ## 🧠 Indent 2.4.0 — lighter on memory
 >
 > Building on 2.3's speed work, 2.4 shrinks how much memory Indent uses. Every
@@ -30,7 +60,7 @@ say "Hello " + name + "!"
 > ### 🧪 Release channels: `stable` and `exp`
 > Two channels now come out of the same pipeline and the same gates:
 > - **stable** is the default, and what `releases/latest` resolves to.
-> - **exp** follows tagged prereleases such as `v2.4.1-exp.1`, published as
+> - **exp** follows tagged prereleases such as `v2.5.0-exp.1`, published as
 >   GitHub *prereleases*, so a stable install is never moved onto an
 >   experimental build by accident.
 >
@@ -39,7 +69,7 @@ say "Hello " + name + "!"
 > The choice is recorded beside the binary, so `indent --update` keeps following
 > it, and the installer verifies the release's `SHA256SUMS.txt` first.
 >
-> ⚠️ **Breaking:** `indent --version` now prints the channel — `indent 2.4.0 (stable)`.
+> ⚠️ **Breaking:** `indent --version` now prints the channel — `indent 2.5.0 (stable)`.
 > Any tooling parsing the version from that line should take the **first** word.
 >
 > Upgrading is automatic: the on-disk program cache changed format, so the first

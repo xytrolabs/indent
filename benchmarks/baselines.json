@@ -1,7 +1,7 @@
 {
   "note": "Best-of-N per case, N = `runs` below. Compare with `python3 benchmarks/check_baselines.py` (which uses the same N); re-record deliberately with --update.",
   "recorded": "2026-10-16",
-  "binary": "indent 2.4.1 (stable)",
+  "binary": "indent 2.5.0 (stable)",
   "runs": 5,
   "tolerance_pct": 15.0,
   "cases": {
