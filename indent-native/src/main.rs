@@ -10848,10 +10848,20 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             if positional.len() != 3 {
                 return Some(Err("replace expects exactly 3 arguments: replace(text, from, to)".to_string()));
             }
-            let text = positional[0].to_string();
-            let from = positional[1].to_string();
-            let to = positional[2].to_string();
-            Some(Ok(Value::Str(text.replace(&from, &to))))
+            // Borrow the operands when they are already strings: `to_string()`
+            // copied the whole input buffer before `str::replace` copied it again.
+            let (text, from, to) = match (&positional[0], &positional[1], &positional[2]) {
+                (Value::StrShared(t), Value::StrShared(f), Value::StrShared(r)) => {
+                    (t.as_str(), f.as_str(), r.as_str())
+                }
+                _ => {
+                    let t = positional[0].to_string();
+                    let f = positional[1].to_string();
+                    let r = positional[2].to_string();
+                    return Some(Ok(Value::Str(t.replace(&f, &r))));
+                }
+            };
+            Some(Ok(Value::Str(text.replace(from, to))))
         }
         "str_zfill" => {
             if positional.len() != 2 {
@@ -17477,7 +17487,13 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
                         {
                             let key_val = eval_ast(&args[1], ctx)?;
                             if let Some(Value::DictShared(map)) = ctx.get_var_ref(&parts[0]) {
-                                return Ok(Value::Bool(map.contains_key(&key_val.to_string())));
+                                // Borrow the key when it is already a string: the
+                                // old form built a fresh `String` per lookup.
+                                let found = match &key_val {
+                                    Value::StrShared(s) => map.contains_key(s.as_str()),
+                                    other => map.contains_key(other.to_string().as_str()),
+                                };
+                                return Ok(Value::Bool(found));
                             }
                         }
                     }
