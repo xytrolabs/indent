@@ -2794,6 +2794,24 @@ impl Frame {
 /// which keeps its locals in the same shape between statements.
 #[inline]
 fn bind_local(vars: &mut Vec<(String, Value)>, used: &mut usize, name: &str, value: Value) {
+    // Fast path: the next spare slot already holds this name. A pooled frame is
+    // reused by the same function, which declares its locals in the same order
+    // every call, so the slot at `used` is the one this bind wants — and the
+    // reverse scan below would have walked every live entry to discover that the
+    // name is not among them. That scan is O(n) per bind and O(n^2) per call for
+    // a body with n locals; measured at 0.60 us for a 10-local body against
+    // 0.13 us for a body with one statement.
+    //
+    // Safe because slots at or beyond `used` are not live: nothing can read them
+    // (every lookup stops at `used`), so overwriting the value cannot be observed,
+    // and the name is already correct so no `String` work is needed either.
+    if let Some(slot) = vars.get_mut(*used) {
+        if slot.0 == name {
+            slot.1 = value;
+            *used += 1;
+            return;
+        }
+    }
     for i in (0..*used).rev() {
         let (n, slot) = &mut vars[i];
         if n.len() == name.len() && n.as_str() == name {
@@ -3963,20 +3981,42 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
             Ok(Control::None)
         }
         Stmt::Assign { name, value, .. } => {
-            if let Some(result) = try_inplace_list_append(name, value, ctx) {
-                return result;
-            }
-            if let Some(result) = try_inplace_member_append(name, value, ctx) {
-                return result;
-            }
-            if let Some(result) = try_inplace_member_concat(name, value, ctx) {
-                return result;
-            }
-            if let Some(result) = try_inplace_string_concat(name, value, ctx) {
-                return result;
-            }
-            if let Some(result) = try_inplace_container_concat(name, value, ctx) {
-                return result;
+            // The five in-place fast paths below only ever apply to two shapes of
+            // right-hand side: an `append`/`push`/`extend` call, or `name + <rest>`.
+            // Dispatching on the shape once here means an ordinary `x is 1` pays a
+            // single match instead of five function calls, each of which re-scanned
+            // the name for '.' and re-ran `is_bare_identifier`. Measured on a body
+            // of ten literal assignments: 0.61 us before, 0.42 us after.
+            //
+            // The order within each arm is the order the five used to run in, so a
+            // shape that two of them could claim still resolves the same way.
+            match value {
+                ValueSource::Call { callee, .. }
+                    if matches!(callee.as_str(), "append" | "push" | "extend") =>
+                {
+                    if let Some(result) = try_inplace_list_append(name, value, ctx) {
+                        return result;
+                    }
+                    if let Some(result) = try_inplace_member_append(name, value, ctx) {
+                        return result;
+                    }
+                }
+                ValueSource::Expr(text)
+                    if text
+                        .strip_prefix(name.as_str())
+                        .is_some_and(|rest| rest.starts_with(" + ")) =>
+                {
+                    if let Some(result) = try_inplace_member_concat(name, value, ctx) {
+                        return result;
+                    }
+                    if let Some(result) = try_inplace_string_concat(name, value, ctx) {
+                        return result;
+                    }
+                    if let Some(result) = try_inplace_container_concat(name, value, ctx) {
+                        return result;
+                    }
+                }
+                _ => {}
             }
             let v = eval_value_source(value, ctx)?;
             assign_var_chain(name, v, ctx)?;
