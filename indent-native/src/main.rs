@@ -3905,6 +3905,37 @@ fn eval_value_source(value: &ValueSource, ctx: &mut ExecContext<'_>) -> Result<V
                 }
                 eval_expr(callee, ctx)
             } else {
+                // Fast path: a plain local function called with positional
+                // arguments. `exec_call_inner` has the same path, but reaching it
+                // costs two calls and a second scan of the argument list — and
+                // this is the shape every `acc is f 1 2` in a loop takes.
+                //
+                // The conditions are exactly the ones that path checks, plus
+                // `!safe_mode()`: in safe mode a user function whose name looks
+                // dangerous is refused there, and skipping the call must not skip
+                // that refusal.
+                if !safe_mode()
+                    && ctx.module_scope.is_empty()
+                    && ctx.rt.classes.is_empty()
+                    && ctx.rt.modules.is_empty()
+                    && ctx.rt.async_funcs.is_empty()
+                    && !vm_call_is_special(callee)
+                    && !matches!(callee.as_str(), "call_func" | "call_func_lenient" | "dispatch")
+                    && args.iter().all(|a| matches!(a, ArgItem::Positional(_)))
+                {
+                    if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
+                        let f = Arc::clone(f);
+                        let mut positional = ctx.take_args(args.len());
+                        for a in args {
+                            if let ArgItem::Positional(expr) = a {
+                                positional.push(eval_expr(expr, ctx)?);
+                            }
+                        }
+                        let out = invoke_function(&f, &positional, &NO_NAMED, ctx);
+                        ctx.give_args(positional);
+                        return out;
+                    }
+                }
                 exec_call(callee, args, ctx)
             }
         }
@@ -8843,7 +8874,7 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
                         positional.push(eval_expr(expr, ctx)?);
                     }
                 }
-                let out = invoke_function(&f, &positional, &HashMap::new(), ctx);
+                let out = invoke_function(&f, &positional, &NO_NAMED, ctx);
                 ctx.give_args(positional);
                 return out;
             }
@@ -10030,7 +10061,7 @@ fn invoke_callable_values(
         if !vm_call_is_special(callee) {
             if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
                 let f = Arc::clone(f);
-                return invoke_function(&f, positional, &HashMap::new(), ctx);
+                return invoke_function(&f, positional, &NO_NAMED, ctx);
             }
         }
     }
@@ -10270,6 +10301,13 @@ static BUILTIN_NAME_SET: LazyLock<HashSet<&'static str, FxBuildHasher>> = LazyLo
     }
     set
 });
+
+/// An empty named-argument map, for the calls that have none.
+///
+/// `&HashMap::new()` built a fresh map — and a fresh `RandomState`, which reads a
+/// thread-local — on every call that passed no named arguments, which is almost
+/// all of them.
+static NO_NAMED: LazyLock<HashMap<String, Value>> = LazyLock::new(HashMap::new);
 
 /// Invoke a builtin that was bound as a value via `get <builtin>`.
 fn invoke_builtin_callable(name: &str, positional: &[Value], named: &HashMap<String, Value>) -> Result<Value, String> {
@@ -17472,7 +17510,19 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             Ok(Value::Dict(out))
         }
-        Expr::Var(parts) => resolve_var_chain(parts, ctx),
+        Expr::Var(parts) => {
+            // A single-part name is the overwhelming majority of variable reads,
+            // and `resolve_var_chain` exists for the dotted chains. Reading it
+            // here skips that call for every `a` in `a + b`; the fallback is the
+            // same function, so a name that is not a variable still resolves to a
+            // function value or a zero-arg builtin exactly as before.
+            if parts.len() == 1 {
+                if let Some(v) = ctx.get_var(&parts[0]) {
+                    return Ok(v);
+                }
+            }
+            resolve_var_chain(parts, ctx)
+        }
         Expr::Index { target, index } => {
             // Fast path: `container[i]` where the container is a bare variable.
             //
@@ -17643,6 +17693,15 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             let a = eval_ast(lhs, ctx)?;
             let b = eval_ast(rhs, ctx)?;
+            // Two ints: the whole operator is decided here, exactly as the VM's
+            // `Bin` instruction does it. `int_fast` is `eval_binary`'s own integer
+            // arms, so nothing is decided differently — this only skips the call
+            // and the object-method dispatch that a pair of ints can never need.
+            if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                if let Some(v) = op.int_fast(*x, *y) {
+                    return Ok(v);
+                }
+            }
             eval_binary(*op, a, b, ctx)
         }
         Expr::Comprehension { kind, result_expr, key_expr, item_name, iterable, condition } => {
