@@ -735,40 +735,6 @@ struct FunctionDef {
     /// properties never change, and the call path used to re-check them on every
     /// invocation.
     plain_params: bool,
-    /// The expression and line of a body that is exactly one `give`, if it is.
-    ///
-    /// Computed once per function: the body never changes. A single-`give` body is
-    /// the shape of every getter, accessor and one-line helper, and it is the one
-    /// body the tree-walker can run without a statement dispatch at all.
-    single_give: OnceLock<Option<SingleGive>>,
-}
-
-/// A body that is exactly one `give`: its expression text, its line, and — once
-/// the first call has parsed it — the AST.
-///
-/// The AST is kept so a call does not go through the expression memo's
-/// hash-and-compare for the same text on every invocation. `eval_ast` on the
-/// parsed form is what `eval_expr` ends up doing for every expression anyway; the
-/// memo only saves the parse, and the parse is already saved here.
-#[derive(Debug, Clone)]
-struct SingleGive {
-    expr: String,
-    line: usize,
-    ast: OnceLock<Option<Arc<Expr>>>,
-}
-
-/// The expression of a body that is exactly one `give`, if it is.
-fn single_give_body(f: &FunctionDef) -> Option<&SingleGive> {
-    f.single_give
-        .get_or_init(|| match f.body.as_slice() {
-            [Stmt::Give { expr, line }] => Some(SingleGive {
-                expr: expr.clone(),
-                line: *line,
-                ast: OnceLock::new(),
-            }),
-            _ => None,
-        })
-        .as_ref()
 }
 
 /// Whether `params` are all plain positional parameters.
@@ -3939,37 +3905,6 @@ fn eval_value_source(value: &ValueSource, ctx: &mut ExecContext<'_>) -> Result<V
                 }
                 eval_expr(callee, ctx)
             } else {
-                // Fast path: a plain local function called with positional
-                // arguments. `exec_call_inner` has the same path, but reaching it
-                // costs two calls and a second scan of the argument list — and
-                // this is the shape every `acc is f 1 2` in a loop takes.
-                //
-                // The conditions are exactly the ones that path checks, plus
-                // `!safe_mode()`: in safe mode a user function whose name looks
-                // dangerous is refused there, and skipping the call must not skip
-                // that refusal.
-                if !safe_mode()
-                    && ctx.module_scope.is_empty()
-                    && ctx.rt.classes.is_empty()
-                    && ctx.rt.modules.is_empty()
-                    && ctx.rt.async_funcs.is_empty()
-                    && !vm_call_is_special(callee)
-                    && !matches!(callee.as_str(), "call_func" | "call_func_lenient" | "dispatch")
-                    && args.iter().all(|a| matches!(a, ArgItem::Positional(_)))
-                {
-                    if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
-                        let f = Arc::clone(f);
-                        let mut positional = ctx.take_args(args.len());
-                        for a in args {
-                            if let ArgItem::Positional(expr) = a {
-                                positional.push(eval_expr(expr, ctx)?);
-                            }
-                        }
-                        let out = invoke_function(&f, &positional, &NO_NAMED, ctx);
-                        ctx.give_args(positional);
-                        return out;
-                    }
-                }
                 exec_call(callee, args, ctx)
             }
         }
@@ -4063,7 +3998,6 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                             externals: OnceLock::new(),
                             uses_args: OnceLock::new(),
                             plain_params: params_are_plain(params),
-                            single_give: OnceLock::new(),
                         }),
                     );
                 }
@@ -4253,7 +4187,6 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
                 externals: OnceLock::new(),
                 uses_args: OnceLock::new(),
                 plain_params: params_are_plain(params),
-                single_give: OnceLock::new(),
             });
             Arc::make_mut(&mut ctx.rt.funcs).insert(name.clone(), f.clone());
             Arc::make_mut(&mut ctx.rt.callables).insert(name.clone(), Callable::Local(f));
@@ -8910,7 +8843,7 @@ fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) ->
                         positional.push(eval_expr(expr, ctx)?);
                     }
                 }
-                let out = invoke_function(&f, &positional, &NO_NAMED, ctx);
+                let out = invoke_function(&f, &positional, &HashMap::new(), ctx);
                 ctx.give_args(positional);
                 return out;
             }
@@ -9996,25 +9929,6 @@ fn invoke_function(
             g.insert("__gen_values__".to_string(), Value::List(values));
             Ok(Value::Dict(g.into()))
         } else {
-            // Fast path: a body that is exactly one `give <expr>` — a getter, an
-            // accessor, a one-line helper. Running it through `exec_block` and
-            // `exec_stmt` costs a statement dispatch and a `Control` round trip
-            // for what is a single expression evaluation. The body has no loop,
-            // so `resumed_body` would have walked it anyway.
-            if let Some(give) = single_give_body(f) {
-                let ast = give.ast.get_or_init(|| ctx.rt.cached_expr(&give.expr).ok());
-                let v = match ast {
-                    Some(ast) => eval_ast(ast, ctx),
-                    None => eval_expr(&give.expr, ctx),
-                }
-                .map_err(|e| format!("Line {}: {}", give.line, e))?;
-                return match &f.return_type {
-                    Some(rt) => coerce_type(0, "return", rt, v).map_err(|_| {
-                        format!("Return value does not match declared type '{}'", rt)
-                    }),
-                    None => Ok(v),
-                };
-            }
             match resumed_body(f, ctx)? {
                 Control::Return(v) => {
                     if let Some(rt) = &f.return_type {
@@ -10116,7 +10030,7 @@ fn invoke_callable_values(
         if !vm_call_is_special(callee) {
             if let Some(Callable::Local(f)) = ctx.rt.callables.get(callee) {
                 let f = Arc::clone(f);
-                return invoke_function(&f, positional, &NO_NAMED, ctx);
+                return invoke_function(&f, positional, &HashMap::new(), ctx);
             }
         }
     }
@@ -10356,13 +10270,6 @@ static BUILTIN_NAME_SET: LazyLock<HashSet<&'static str, FxBuildHasher>> = LazyLo
     }
     set
 });
-
-/// An empty named-argument map, for the calls that have none.
-///
-/// `&HashMap::new()` built a fresh map — and a fresh `RandomState`, which reads a
-/// thread-local — on every call that passed no named arguments, which is almost
-/// all of them.
-static NO_NAMED: LazyLock<HashMap<String, Value>> = LazyLock::new(HashMap::new);
 
 /// Invoke a builtin that was bound as a value via `get <builtin>`.
 fn invoke_builtin_callable(name: &str, positional: &[Value], named: &HashMap<String, Value>) -> Result<Value, String> {
@@ -17565,19 +17472,7 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             Ok(Value::Dict(out))
         }
-        Expr::Var(parts) => {
-            // A single-part name is the overwhelming majority of variable reads,
-            // and `resolve_var_chain` exists for the dotted chains. Reading it
-            // here skips that call for every `a` in `a + b`; the fallback is the
-            // same function, so a name that is not a variable still resolves to a
-            // function value or a zero-arg builtin exactly as before.
-            if parts.len() == 1 {
-                if let Some(v) = ctx.get_var(&parts[0]) {
-                    return Ok(v);
-                }
-            }
-            resolve_var_chain(parts, ctx)
-        }
+        Expr::Var(parts) => resolve_var_chain(parts, ctx),
         Expr::Index { target, index } => {
             // Fast path: `container[i]` where the container is a bare variable.
             //
@@ -17748,15 +17643,6 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             let a = eval_ast(lhs, ctx)?;
             let b = eval_ast(rhs, ctx)?;
-            // Two ints: the whole operator is decided here, exactly as the VM's
-            // `Bin` instruction does it. `int_fast` is `eval_binary`'s own integer
-            // arms, so nothing is decided differently — this only skips the call
-            // and the object-method dispatch that a pair of ints can never need.
-            if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
-                if let Some(v) = op.int_fast(*x, *y) {
-                    return Ok(v);
-                }
-            }
             eval_binary(*op, a, b, ctx)
         }
         Expr::Comprehension { kind, result_expr, key_expr, item_name, iterable, condition } => {
