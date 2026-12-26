@@ -3857,12 +3857,49 @@ fn try_inplace_member_concat(
     Some(Ok(Control::None))
 }
 
+/// Could `name` be called? A cheap pre-check for the ambiguous bare-name form.
+///
+/// The parser cannot tell `var x int = a` from a call to a function named `a`, so
+/// it hands over a zero-argument call and `eval_value_source` resolves the
+/// ambiguity. Resolving it by *trying* the call means the common case — a plain
+/// variable — pays for a failed dispatch: the whole chain in `exec_call_inner`,
+/// then an error `String` built and dropped. Measured 0.34 us for `var x int = a`
+/// against 0.15 us for `var x int = (a)`, which is the same read written so the
+/// parser is not in doubt. Asking whether anything callable exists under the name
+/// first turns that into one map probe.
+fn name_is_callable(name: &str, ctx: &ExecContext<'_>) -> bool {
+    // A dotted name may be a module function or an object method, and both are
+    // resolved by the call path itself — leave it to decide.
+    if name.contains('.') {
+        return true;
+    }
+    if ctx.rt.callables.contains_key(name) || ctx.rt.classes.contains_key(name) {
+        return true;
+    }
+    if ctx.module_scope.iter().any(|m| m.entries.contains_key(name)) {
+        return true;
+    }
+    if !ctx.rt.modules.is_empty()
+        && ctx.rt.modules.values().any(|m| m.entries.contains_key(name))
+    {
+        return true;
+    }
+    BUILTIN_NAME_SET.contains(name)
+}
+
 fn eval_value_source(value: &ValueSource, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
     match value {
         ValueSource::Expr(expr) => eval_expr(expr, ctx),
         ValueSource::Call { callee, args } => {
             if args.is_empty() {
-                // Zero-arg call: try callable first, fall back to variable lookup
+                // Zero-arg call: try callable first, fall back to variable lookup.
+                //
+                // The fallback is the common case for a declaration — `var x int =
+                // a` — so the question "is there anything to call here?" is asked
+                // before the call is attempted, not after it fails.
+                if !name_is_callable(callee, ctx) {
+                    return eval_expr(callee, ctx);
+                }
                 if let Ok(v) = exec_call(callee, args, ctx) {
                     return Ok(v);
                 }
@@ -10221,6 +10258,18 @@ const INDENT_BUILTINS: &[&str] = &[
     "ws_recv_text", "ws_recv_text_timeout", "ws_send_text", "yaml_dumps",
     "yaml_loads", "zip", "zip_extract", "zip_list",
 ];
+
+/// The builtin names as a set, for the ambiguous bare-name check in
+/// `eval_value_source`. `INDENT_BUILTINS` is a slice because `builtins` prints it
+/// in order; membership is asked once per `var x = name` declaration, so it has to
+/// be a probe rather than a scan of ~300 names.
+static BUILTIN_NAME_SET: LazyLock<HashSet<&'static str, FxBuildHasher>> = LazyLock::new(|| {
+    let mut set = HashSet::with_hasher(FxBuildHasher::default());
+    for name in INDENT_BUILTINS {
+        set.insert(*name);
+    }
+    set
+});
 
 /// Invoke a builtin that was bound as a value via `get <builtin>`.
 fn invoke_builtin_callable(name: &str, positional: &[Value], named: &HashMap<String, Value>) -> Result<Value, String> {
