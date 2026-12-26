@@ -17472,7 +17472,17 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             Ok(Value::Dict(out))
         }
-        Expr::Var(parts) => resolve_var_chain(parts, ctx),
+        Expr::Var(parts) => {
+            // A single name that is a variable is the overwhelmingly common case,
+            // and `resolve_var_chain` is a separate call that then walks an empty
+            // tail. Read it here and only fall through when it is not a variable.
+            if parts.len() == 1 {
+                if let Some(v) = ctx.get_var(&parts[0]) {
+                    return Ok(v);
+                }
+            }
+            resolve_var_chain(parts, ctx)
+        }
         Expr::Index { target, index } => {
             // Fast path: `container[i]` where the container is a bare variable.
             //
@@ -17643,6 +17653,18 @@ fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
             }
             let a = eval_ast(lhs, ctx)?;
             let b = eval_ast(rhs, ctx)?;
+            // Two ints: the whole operator is decided here, exactly as the VM's
+            // `Bin` arm does. `eval_binary` is a large function — the object-method
+            // dispatch, the string and container arms and every error message live
+            // in it — so it is never inlined, and calling it for `a + b` was about
+            // 30 ns of the 97 ns a two-argument call takes. `int_fast` is the
+            // integer subset of `eval_binary`'s own arms, bit for bit; anything it
+            // declines falls through to `eval_binary` unchanged.
+            if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                if let Some(v) = op.int_fast(*x, *y) {
+                    return Ok(v);
+                }
+            }
             eval_binary(*op, a, b, ctx)
         }
         Expr::Comprehension { kind, result_expr, key_expr, item_name, iterable, condition } => {
