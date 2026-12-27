@@ -174,6 +174,11 @@ cp -a "$PKGROOT/usr" "$PAYLOAD_ROOT/"
 
 tar -czf "$RPM_TOPDIR/SOURCES/indent-root.tar.gz" -C "$WORK_DIR/payload" indent-root
 
+# rpmbuild rejects a changelog date of 1970-01-01: its date parser returns 0
+# (the error sentinel) for that instant, so the entry is reported as a bad date
+# and the whole build fails. Use the build date instead.
+CHANGELOG_DATE="$(LC_ALL=C date +'%a %b %d %Y')"
+
 cat > "$RPM_TOPDIR/SPECS/indent.spec" <<EOF
 Name: indent
 Version: $VERSION
@@ -182,6 +187,10 @@ Summary: Indent language runtime and package tooling
 License: Apache-2.0
 URL: https://github.com/xytrolabs/indent
 Source0: indent-root.tar.gz
+# No debuginfo subpackage: the payload is a shell wrapper plus one binary, and
+# find-debuginfo.sh produces an empty debugfiles.list, which rpmbuild treats as
+# a hard error ("Empty %files file .../debugfiles.list").
+%global debug_package %{nil}
 # No BuildArch: declaring it makes rpm check the spec arch against the *build
 # host's* compatible-arch list, which aborts a cross build on x86_64 with
 # "No compatible architectures found for build". The package arch comes from
@@ -212,7 +221,7 @@ cp -a usr %{buildroot}/
 %doc /usr/share/doc/indent/LICENSE
 
 %changelog
-* Thu Jan 01 1970 Indent Maintainers <opensource@indent-lang.org> - ${VERSION}-1
+* ${CHANGELOG_DATE} Indent Maintainers <opensource@indent-lang.org> - ${VERSION}-1
 - Automated release package
 EOF
 
