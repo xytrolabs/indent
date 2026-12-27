@@ -53,7 +53,7 @@ class Indent < Formula
   desc "Simple, readable, beginner-friendly programming language"
   homepage "https://github.com/${REPO}"
   version "${VERSION}"
-  license "MIT"
+  license "Apache-2.0"
 
   on_macos do
     on_arm do

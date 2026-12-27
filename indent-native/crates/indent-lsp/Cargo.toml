@@ -2,6 +2,7 @@
 name = "indent-lsp"
 version = "2.2.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Language Server Protocol server for Indent — powered by Tower-LSP and indent-core"
 
 [dependencies]

@@ -507,4 +507,4 @@ cargo build --release
 
 ## License
 
-MIT — Xytro Labs © 2026
+Apache License 2.0 — Xytro Labs © 2026

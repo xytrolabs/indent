@@ -179,7 +179,7 @@ Name: indent
 Version: $VERSION
 Release: 1%{?dist}
 Summary: Indent language runtime and package tooling
-License: MIT
+License: Apache-2.0
 URL: https://github.com/xytrolabs/indent
 Source0: indent-root.tar.gz
 # No BuildArch: declaring it makes rpm check the spec arch against the *build

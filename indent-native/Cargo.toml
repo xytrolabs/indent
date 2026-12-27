@@ -2,6 +2,7 @@
 name = "indent"
 version = "2.5.0"
 edition = "2024"
+license = "Apache-2.0"
 
 # Release profile tuned for a tree-walking interpreter: the evaluator is one hot
 # loop spread across many functions, so cross-crate inlining matters a lot.
