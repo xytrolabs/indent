@@ -2,7 +2,7 @@ class Indent < Formula
   desc "Simple, readable, beginner-friendly programming language — Xytro Labs"
   homepage "https://github.com/xytro-labs/indent"
   version "2.1.0"
-  license "MIT"
+  license "Apache-2.0"
 
   if OS.mac? && Hardware::CPU.arm?
     url "https://github.com/xytro-labs/indent/releases/latest/download/indent-v#{version}-aarch64-apple-darwin.tar.gz"
