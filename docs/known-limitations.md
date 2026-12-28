@@ -83,18 +83,18 @@ you know what to expect (and what not to fight).
   the container. Before this, `xs[i]` in a loop was O(n²) — summing a 20 000-item
   list cost 2.5 s and walking a 20 000-key dictionary 9.7 s; both are now ~5 ms.
   Objects (`get_item`) and the positional aliases `argument`/`argument2` keep the
-  copying path. Copy-on-write values (`Arc<Vec<Value>>`) would make *every* read
-  O(1); it is the next planned step and touches ~280 call sites.
+  copying path. Values are copy-on-write — `SharedStr`, `SharedList`, `SharedDict`
+  and `SharedFields` are each an `Arc` — so a read is a refcount bump and the copy
+  happens on the first *write*.
 - **A value's size is fixed, not proportional to its contents.** Every list
   element, call argument and frame slot shares one compile-time stride, so a value
   cannot be 1 byte for a small number and grow from there. The lever is the
-  smallest size for *all* values: `size_of::<Value>()` is 56 bytes, and the only
-  variant forcing it is the class instance (`String` + two boxed maps + flag).
-  The 8–16 byte values CPython, Lua, LuaJIT and V8 use require boxing every
-  string, list, set and dict, which adds an allocation and indirection to the most
-  common types; shrinking `Value` from 128 to 56 bytes measurably saved memory but
-  not time, so this is recorded as a trade to take only alongside copy-on-write
-  values.
+  smallest size for *all* values: `size_of::<Value>()` is 24 bytes, pinned by
+  `tests::value_size_guardrail` (which asserts `<= 32`). The 8–16 byte values
+  CPython, Lua, LuaJIT and V8 use require boxing every string, list, set and dict,
+  which adds an allocation and indirection to the most common types; shrinking
+  `Value` measurably saved memory but not time, so this is recorded as a trade to
+  take only alongside copy-on-write values — which have now landed.
 
 ## The `__incache__` parsed-program cache
 
