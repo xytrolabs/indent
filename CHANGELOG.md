@@ -1,5 +1,93 @@
 # Indent Changelog
 
+## 2.5.1-exp1 — 2026-12-27 (experimental — safe mode, stack overflows, and a set of panics)
+
+First experimental build of 2.5.1. A user building Indent into a game engine (a fork called
+MetroIndent) ran odd and randomly generated programs through 2.5.0 and sent twenty
+reproducers. Every one of them is fixed here. The most serious are the safe-mode holes:
+the other problems stop a program, but those let an untrusted program reach the machine
+it runs on.
+
+### Safe mode can no longer be bypassed
+
+There are two ways to call a function — the statement path and the expression path — and
+only the first checked safe mode. So `spawn("work")` was refused on a line of its own
+and allowed after `var t =`. The same was true for `future`, `parallel`, `coop`,
+`run_file` and `http_serve`. Statements with a syntax of their own, `open` and `launch`,
+were not checked at all.
+
+- Both dispatchers now share one `safe_mode_refuses` check, so the two paths cannot
+drift apart again.
+- `open` and `launch` are refused outright.
+- `import` no longer walks up through the folders above the program: in safe mode it
+  stays inside the program's own folder and the installed packages.
+- The opposite bug is fixed too: `Point(1, 2)` for the program's own class was refused,
+  because any name that was not an allowed builtin was rejected before the class was
+  looked up. The allowlist now only applies to names that really are builtins.
+
+### The stack no longer overflows
+
+A stack overflow cannot be caught, so `do` / `catch` does not help — the process ends.
+
+- **Recursion inside a `repeat`** got past the depth limit of 500: the limit was only
+  checked when the frame count was a multiple of 8, and a `repeat` pushes a frame of its
+  own, so the count could skip every multiple of 8. The limit is now checked at every
+  call.
+- **A sum of 20 000 terms** on one line overflowed the evaluator, which walks a
+  left-nested chain recursively. The evaluator now has a depth ceiling and reports
+  "Expression is too deeply nested to evaluate".
+- **5 000 nested brackets** overflowed the parser. It now has a nesting ceiling and
+  reports "Expression is nested too deeply".
+- **Freeing a list nested 300 000 deep** overflowed the stack, because dropping it
+  recursed once per level. `SharedList` and `SharedDict` now drop nested containers
+  iteratively, with an explicit work stack.
+
+### The time limit stops recursion
+
+The clock and `--max-steps` were only looked at in loops, so a recursive program ran to
+its end under `--timeout-ms`. A function call now counts as a step, like a round of a
+loop. **This changes what `--max-steps` means**, so a program that uses it may need a
+higher number.
+
+### Values that are too large are an error, not an abort
+
+Rust aborts when it cannot get the memory it asks for, which `do` / `catch` cannot
+catch. `repeat_str("a", 900000000000)` and a `join` with a long separator ended the
+process. Both now check the result size first and report an error a program can catch.
+One value may use at most 1 GB.
+
+### Sorting numbers together with text
+
+`sort([10, "5", 9])` gave `[10, 5, 9]`, and a longer mixed list panicked: numbers were
+compared as numbers but a number and a text were compared as text, so 9 < 10,
+10 < "5" and "5" < 9 — a cycle, which Rust's sort detects and panics on. Mixed types
+are now ordered by type rank: numbers, then booleans, then text, then lists, sets,
+dicts, objects, functions, modules, empty. **A mixed list can therefore come out in a
+different order than before.**
+
+### Panics in single builtins
+
+| call | 2.5.0 | 2.5.1 |
+| --- | --- | --- |
+| `str_zfill("12345", 3)` | panicked (`3 - 5` underflowed) | `12345` |
+| `math_factorial(9223372036854775807)` | never finished | an error (max 20!) |
+| `say ~é` | panicked in the tokenizer | a syntax error |
+| `permutations()`, `combinations([1])`, `accumulate()`, `cycle([1])`, `cycle()` | panicked (index out of bounds) | an error naming the arguments |
+| `div_int(m, -1)` / `mod_int(m, -1)` on the smallest int | panicked (divide overflow) | a result |
+| `random_int` over the whole range | panicked | a result |
+| `time_format(-86400, "%Y-%m-%d")` | panicked (before 1970) | `1969-12-31` |
+| `interpolate` on a text with a million `{` | still running after 10 s | finishes at once |
+| comparing two sets of 20 000 items | 8 seconds | finishes at once |
+| `fun g a == b` | read the same `==` for ever | an ordinary error |
+
+`math_factorial` also gave wrong numbers from 21 on, because the result no longer fits
+in an int; it is now refused above 20.
+
+### Known, not fixed
+
+- When something fails inside a loop in a function, the error can name the line where
+the function was called and not the line that failed.
+
 ## 2.5.0 — 2026-12-26 (stable)
 
 The call gap is closed. 2.4.1 left Indent 3–4× behind CPython on function calls; 2.5.0

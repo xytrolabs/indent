@@ -983,11 +983,98 @@ struct ModuleInstance {
 #[derive(Debug, Clone, Default)]
 struct SharedList(Arc<Vec<Value>>);
 
+/// An empty list shared by every `SharedList` that has been taken apart.
+///
+/// Cloning it is a refcount bump, so `Drop` and `into_vec` can move the real
+/// buffer out without allocating a replacement.
+fn empty_list_arc() -> Arc<Vec<Value>> {
+    static EMPTY: LazyLock<Arc<Vec<Value>>> = LazyLock::new(|| Arc::new(Vec::new()));
+    Arc::clone(&EMPTY)
+}
+
+/// Whether dropping this value could recurse into another container.
+fn is_container(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::ListShared(_) | Value::SetShared(_) | Value::DictShared(_) | Value::Object { .. }
+    )
+}
+
+/// Drop `v`, expanding nested containers onto `work` instead of recursing.
+///
+/// A list nested 300 000 deep overflowed the stack when it was freed, because
+/// dropping it recursed once per level. This walks it with an explicit stack.
+fn drop_iteratively(v: Value, work: &mut Vec<Value>) {
+    match v {
+        Value::ListShared(mut l) => {
+            if Arc::strong_count(&l.0) == 1 {
+                let inner = std::mem::replace(&mut l.0, empty_list_arc());
+                if let Ok(mut items) = Arc::try_unwrap(inner) {
+                    work.append(&mut items);
+                }
+            }
+        }
+        Value::SetShared(mut s) => {
+            if Arc::strong_count(&s.0) == 1 {
+                let inner = std::mem::replace(&mut s.0, empty_list_arc());
+                if let Ok(mut items) = Arc::try_unwrap(inner) {
+                    work.append(&mut items);
+                }
+            }
+        }
+        Value::DictShared(mut d) => {
+            if Arc::strong_count(&d.0) == 1 {
+                let inner = std::mem::replace(&mut d.0, empty_dict_arc());
+                if let Ok(dict) = Arc::try_unwrap(inner) {
+                    match dict {
+                        SmallDict::Small(pairs) => {
+                            for (_, val) in pairs {
+                                work.push(val);
+                            }
+                        }
+                        SmallDict::Large(map) => {
+                            for (_, val) in map {
+                                work.push(val);
+                            }
+                        }
+                        SmallDict::Empty => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Drop for SharedList {
+    fn drop(&mut self) {
+        // Only the last handle can free the buffer.
+        if Arc::strong_count(&self.0) != 1 {
+            return;
+        }
+        // A deeply nested list is short at every level (`[[[…]]]`), so only a
+        // short list can be the one that would recurse too far. Scanning a long
+        // list on every drop cost the append benchmarks ~50 ns a step, so the
+        // length check comes first and rules those out in one compare.
+        if self.0.len() > 16 || !self.0.iter().any(is_container) {
+            return;
+        }
+        let arc = std::mem::replace(&mut self.0, empty_list_arc());
+        let Ok(mut work) = Arc::try_unwrap(arc) else {
+            return;
+        };
+        while let Some(v) = work.pop() {
+            drop_iteratively(v, &mut work);
+        }
+    }
+}
+
 impl SharedList {
     /// The elements themselves, for a caller that needs to own them — taking them out
     /// of the `Arc` when nothing else holds it, and copying only when something does.
-    fn into_vec(self) -> Vec<Value> {
-        match Arc::try_unwrap(self.0) {
+    fn into_vec(mut self) -> Vec<Value> {
+        let arc = std::mem::replace(&mut self.0, empty_list_arc());
+        match Arc::try_unwrap(arc) {
             Ok(vec) => vec,
             Err(shared) => (*shared).clone(),
         }
@@ -1062,10 +1149,59 @@ impl std::ops::DerefMut for SharedFields {
 #[derive(Debug, Clone, Default)]
 struct SharedDict(Arc<SmallDict>);
 
+/// An empty dict shared by every `SharedDict` that has been taken apart.
+fn empty_dict_arc() -> Arc<SmallDict> {
+    static EMPTY: LazyLock<Arc<SmallDict>> = LazyLock::new(|| Arc::new(SmallDict::Empty));
+    Arc::clone(&EMPTY)
+}
+
+impl Drop for SharedDict {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) != 1 {
+            return;
+        }
+        // Same reasoning as `SharedList`: only a small dict can be the deeply
+        // nested one, and the length check is one compare.
+        if self.0.len() > 16 {
+            return;
+        }
+        let nested = match &*self.0 {
+            SmallDict::Small(pairs) => pairs.iter().any(|(_, v)| is_container(v)),
+            SmallDict::Large(map) => map.values().any(is_container),
+            SmallDict::Empty => false,
+        };
+        if !nested {
+            return;
+        }
+        let arc = std::mem::replace(&mut self.0, empty_dict_arc());
+        let Ok(dict) = Arc::try_unwrap(arc) else {
+            return;
+        };
+        let mut work: Vec<Value> = Vec::new();
+        match dict {
+            SmallDict::Small(pairs) => {
+                for (_, val) in pairs {
+                    work.push(val);
+                }
+            }
+            SmallDict::Large(map) => {
+                for (_, val) in map {
+                    work.push(val);
+                }
+            }
+            SmallDict::Empty => {}
+        }
+        while let Some(v) = work.pop() {
+            drop_iteratively(v, &mut work);
+        }
+    }
+}
+
 impl SharedDict {
     /// The entries themselves, for a caller that needs to own them.
-    fn into_inner(self) -> SmallDict {
-        match Arc::try_unwrap(self.0) {
+    fn into_inner(mut self) -> SmallDict {
+        let arc = std::mem::replace(&mut self.0, empty_dict_arc());
+        match Arc::try_unwrap(arc) {
             Ok(dict) => dict,
             Err(shared) => (*shared).clone(),
         }
@@ -2040,6 +2176,13 @@ fn interpolate_string(s: &str, ctx: &ExecContext<'_>) -> String {
             let mut j = start;
             while j < bytes.len() && bytes[j] != b'}' {
                 j += 1;
+            }
+            if j == bytes.len() {
+                // No closing brace anywhere after this one, so no placeholder can
+                // start here: copy the rest and stop. Without this, every `{` in a
+                // string with no `}` rescanned to the end — quadratic.
+                out.push_str(&s[i..]);
+                break;
             }
             if j < bytes.len() && j > start {
                 let var_name = &s[start..j];
@@ -4461,6 +4604,9 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
         }
         Stmt::Launch { expr, line } => {
             // launch <path> — run another Indent file in this runtime.
+            if safe_mode() {
+                return Err(format!("Line {line}: 'launch' is not allowed in safe mode"));
+            }
             let path_val = eval_expr(expr, ctx)?;
             let raw = path_val.to_string();
             let mut path = PathBuf::from(&raw);
@@ -4509,6 +4655,9 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut ExecContext<'_>) -> Result<Control, String> 
             exec_stmt(target, ctx)
         }
         Stmt::Open { line, mode, path_expr, binding, body } => {
+            if safe_mode() {
+                return Err(format!("Line {line}: 'open' is not allowed in safe mode"));
+            }
             let path_val = eval_expr(path_expr, ctx)
                 .map_err(|e| format!("Line {}: {}", line, e))?;
             let path = path_val.to_string();
@@ -7373,14 +7522,9 @@ fn budget_error() -> String {
 /// hottest function in the interpreter.
 #[inline(always)]
 fn depth_ok(depth: usize) -> bool {
-    // Sampled every eight frames. This runs on every function call and method call,
-    // and a load there is visible: `bench_calls` `add + assign` is 18.5 ns per call.
-    // Testing the low bits costs a register compare, so the guard fires at the next
-    // multiple of eight frames above the configured limit (a limit of 500 stops at
-    // 504, one of 10 at 16) instead of exactly at it.
-    if depth & 7 != 0 {
-        return true;
-    }
+    // Checked at every call. Sampling every eight frames let a `repeat` inside a
+    // recursive function slip past the limit: the loop pushes a frame of its own,
+    // so the depth advances by two per level and can skip every multiple of eight.
     depth as u64 <= MAX_DEPTH.load(Ordering::Relaxed)
 }
 
@@ -8864,6 +9008,11 @@ fn find_module_file(current_dir: &Path, module_name: &str) -> Option<PathBuf> {
         if let Some(found) = module_in_dir(&pkg_dir, &module_rel) {
             return Some(found);
         }
+        // Safe mode stays inside the program's own folder: walking up would let a
+        // script import a module from a parent directory it was never given.
+        if safe_mode() {
+            break;
+        }
         cursor = dir.parent();
     }
 
@@ -8920,19 +9069,8 @@ fn exec_call(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) -> Resul
 }
 
 fn exec_call_inner(callee: &str, args: &[ArgItem], ctx: &mut ExecContext<'_>) -> Result<Value, String> {
-    if safe_mode() {
-        let lc = callee.to_ascii_lowercase();
-        let dangerous = lc.starts_with("py.")
-            || lc.starts_with("os_") || lc.starts_with("http") || lc.starts_with("ws_")
-            || lc.starts_with("python_") || lc.starts_with("file_") || lc.starts_with("sqlite")
-            || lc.starts_with("csv_") || lc.starts_with("future_") || lc.starts_with("task_")
-            || lc.starts_with("process_") || lc.starts_with("zip_")
-            || matches!(lc.as_str(), "spawn" | "parallel" | "coop" | "run_file"
-                | "http_serve" | "http_serve_dir" | "ask" | "gui_show_html" | "sleep"
-                | "glob" | "walk" | "process_exit");
-        if dangerous {
-            return Err(format!("'{callee}' is not allowed in safe mode"));
-        }
+    if safe_mode() && safe_mode_refuses(callee) {
+        return Err(format!("'{callee}' is not allowed in safe mode"));
     }
     // Fast path: a plain local function called with positional arguments only,
     // with nothing that could shadow it. This is the canonical Indent call form
@@ -9947,6 +10085,14 @@ fn invoke_function(
         ctx.pop_frame();
         return Err(depth_limit_error());
     }
+    // A call counts as a step, like a round of a loop. The clock and
+    // `--max-steps` used to be checked only in loops, so a recursive program ran
+    // to its end under `--timeout-ms`. `over_budget` is two relaxed loads when no
+    // budget is configured.
+    if over_budget(1) {
+        ctx.pop_frame();
+        return Err(budget_error());
+    }
 
     if !f.params.is_empty() {
         // Fast path: the overwhelmingly common call — no named arguments, no
@@ -10162,6 +10308,12 @@ fn invoke_callable_values(
     positional: &[Value],
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value, String> {
+    // Safe mode is enforced here too: this is the expression path, and it used to
+    // be the way round the check in `exec_call_inner` — `spawn("work")` was refused
+    // on a line of its own and allowed after `var t =`.
+    if safe_mode() && safe_mode_refuses(callee) {
+        return Err(format!("'{callee}' is not allowed in safe mode"));
+    }
     // Fast path: a plain local function, with no module scope to shadow it and no
     // async wrapper. This is what a compiled loop calls, and it skips the chain of
     // special-case name comparisons below. The names that have special handling
@@ -10348,8 +10500,27 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
             x.len().cmp(&y.len())
         }
         (Value::Empty, Value::Empty) => std::cmp::Ordering::Equal,
-        // Mixed types: fall back to string representation for a stable order.
-        _ => a.to_string().cmp(&b.to_string()),
+        // Mixed types: order by type rank. Comparing them as text made the order
+        // inconsistent — 9 < 10 as numbers but 10 < "5" and "5" < 9 as text — which
+        // is a cycle, and Rust's sort panics when it notices one.
+        _ => value_rank(a).cmp(&value_rank(b)),
+    }
+}
+
+/// The sort order between values of different types: numbers, then booleans, then
+/// text, then lists, sets, dicts, objects, functions, modules, empty.
+fn value_rank(v: &Value) -> u8 {
+    match v {
+        Value::Int(_) | Value::Float(_) => 0,
+        Value::Bool(_) => 1,
+        Value::StrShared(_) => 2,
+        Value::ListShared(_) => 3,
+        Value::SetShared(_) => 4,
+        Value::DictShared(_) => 5,
+        Value::Object { .. } => 6,
+        Value::Func(_) => 7,
+        Value::Module(_) => 8,
+        Value::Empty => 9,
     }
 }
 
@@ -10620,6 +10791,24 @@ fn safe_mode() -> bool {
     SAFE_MODE.load(Ordering::Relaxed)
 }
 
+/// Names safe mode refuses outright, whichever dispatcher reaches them.
+///
+/// There are two ways to call a function — the statement path (`exec_call_inner`)
+/// and the expression path (`invoke_callable_values`) — and only the first used to
+/// check this, so `spawn("work")` was refused on a line of its own and allowed
+/// after `var t =`. Both now ask this one function.
+fn safe_mode_refuses(callee: &str) -> bool {
+    let lc = callee.to_ascii_lowercase();
+    lc.starts_with("py.")
+        || lc.starts_with("os_") || lc.starts_with("http") || lc.starts_with("ws_")
+        || lc.starts_with("python_") || lc.starts_with("file_") || lc.starts_with("sqlite")
+        || lc.starts_with("csv_") || lc.starts_with("future_") || lc.starts_with("task_")
+        || lc.starts_with("process_") || lc.starts_with("zip_")
+        || matches!(lc.as_str(), "spawn" | "parallel" | "coop" | "run_file"
+            | "http_serve" | "http_serve_dir" | "ask" | "gui_show_html" | "sleep"
+            | "glob" | "walk" | "process_exit" | "open" | "launch")
+}
+
 /// Default-deny allowlist for `--safe`: only pure / computational builtins.
 /// Anything not listed here is blocked in safe mode.
 fn is_safe_builtin(name: &str) -> bool {
@@ -10669,7 +10858,11 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
     } else {
         callee
     };
-    if safe_mode() && !is_safe_builtin(builtin) {
+    // Only refuse names this function actually handles. A name that is not a
+    // builtin at all — a class, a user function — has to fall through to its own
+    // dispatch, which applies its own safe-mode rules; refusing it here is what
+    // made `Point(1, 2)` fail in safe mode.
+    if safe_mode() && !is_safe_builtin(builtin) && BUILTIN_NAME_SET.contains(builtin) {
         return Some(Err(format!("'{builtin}' is not allowed in safe mode")));
     }
     match builtin {
@@ -10972,7 +11165,21 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
                     _ => return Some(Err(format!("join expects a list and a separator, got {} and {}", positional[0].type_name(), positional[1].type_name()))),
                 }
             };
-            let out = items.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(&sep);
+            // Size check before joining: a huge join aborts the process (Rust
+            // aborts when an allocation fails), which `do`/`catch` cannot catch.
+            // The strings are built first and their lengths summed, so this is
+            // the same single pass the join itself needs — estimating from the
+            // values instead meant formatting every item twice.
+            let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+            let total: usize = parts.iter().map(|s| s.len()).sum::<usize>()
+                + sep.len().saturating_mul(parts.len().saturating_sub(1));
+            if total > (1 << 30) {
+                return Some(Err(format!(
+                    "join: result would be {} bytes, over the 1073741824 byte limit",
+                    total
+                )));
+            }
+            let out = parts.join(&sep);
             Some(Ok(Value::Str(out)))
         }
         "chr" | "from_char_code" => {
@@ -11136,7 +11343,13 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             }
             let text = positional[0].to_string();
             let width = to_i64_value(&positional[1]).unwrap_or(0);
-            let pad = width as usize - text.len();
+            // `width - text.len()` underflowed when the text was already wider
+            // than the requested width, which panicked in a release build.
+            let pad = if width > 0 {
+                (width as usize).saturating_sub(text.len())
+            } else {
+                0
+            };
             let out = if pad > 0 { format!("{}{}", "0".repeat(pad), text) } else { text };
             Some(Ok(Value::Str(out)))
         }
@@ -12445,7 +12658,9 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
                 return Some(Err("div_int division by zero".to_string()));
             }
 
-            Some(Ok(Value::Int(left / right)))
+            // `i64::MIN / -1` overflows and panics in a release build; wrap it
+            // the way the arithmetic operators already do.
+            Some(Ok(Value::Int(left.checked_div(right).unwrap_or(i64::MIN))))
         }
         "mod_int" => {
             if positional.len() != 2 {
@@ -12475,7 +12690,8 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
                 return Some(Err("mod_int division by zero".to_string()));
             }
 
-            Some(Ok(Value::Int(left % right)))
+            // `i64::MIN % -1` overflows and panics; the remainder is 0.
+            Some(Ok(Value::Int(left.checked_rem(right).unwrap_or(0))))
         }
         "is_even" => {
             if positional.len() != 1 {
@@ -13330,6 +13546,15 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             }
             match &positional[0] {
                 Value::Int(v) if *v >= 0 => {
+                    // 21! overflows i64, so anything above 20 is refused rather
+                    // than looping for a very long time and returning a wrong
+                    // number.
+                    if *v > 20 {
+                        return Some(Err(format!(
+                            "math_factorial: {}! is too large for an int (max 20!)",
+                            v
+                        )));
+                    }
                     let mut r: i64 = 1;
                     for i in 2..=*v {
                         r *= i;
@@ -13572,6 +13797,17 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             }
             let text = positional[0].to_string();
             let count = match &positional[1] { Value::Int(v) => *v as usize, _ => return Some(Err("repeat_str count must be int".to_string())) };
+            // Check the result size before allocating: a huge count aborts the
+            // process (Rust aborts when an allocation fails), which `do`/`catch`
+            // cannot catch.
+            const MAX_VALUE_BYTES: usize = 1 << 30;
+            if text.len().saturating_mul(count) > MAX_VALUE_BYTES {
+                return Some(Err(format!(
+                    "repeat_str: result would be {} bytes, over the {} byte limit",
+                    text.len().saturating_mul(count),
+                    MAX_VALUE_BYTES
+                )));
+            }
             Some(Ok(Value::Str(text.repeat(count))))
         }
         // ── String format (v1.3) ──────────────────────────────
@@ -14006,6 +14242,9 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             Some(Ok(Value::List(result.into_iter().map(Value::List).collect())))
         }
         "permutations" => {
+            if positional.is_empty() {
+                return Some(Err("permutations expects a list".to_string()));
+            }
             let items = match &positional[0] {
                 Value::ListShared(v) => v.clone(),
                 _ => return Some(Err("permutations expects a list".to_string())),
@@ -14041,6 +14280,9 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             Some(Ok(Value::List(out)))
         }
         "combinations" => {
+            if positional.len() < 2 {
+                return Some(Err("combinations expects a list and a length".to_string()));
+            }
             let items = match &positional[0] {
                 Value::ListShared(v) => v.clone(),
                 _ => return Some(Err("combinations expects a list".to_string())),
@@ -14069,6 +14311,9 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             Some(Ok(Value::List(out)))
         }
         "accumulate" => {
+            if positional.is_empty() {
+                return Some(Err("accumulate expects a list".to_string()));
+            }
             let items = match &positional[0] {
                 Value::ListShared(v) => v.clone(),
                 _ => return Some(Err("accumulate expects a list".to_string())),
@@ -14100,6 +14345,9 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             }
         }
         "cycle" => {
+            if positional.len() < 2 {
+                return Some(Err("cycle expects a list and a count".to_string()));
+            }
             let items = match &positional[0] {
                 Value::ListShared(v) => v.clone(),
                 _ => return Some(Err("cycle expects a list".to_string())),
@@ -15995,8 +16243,10 @@ fn time_format_builtin(timestamp: &Value, format: Option<&Value>) -> Result<Valu
         .unwrap_or_else(|| "%Y-%m-%d %H:%M:%S".to_string());
 
     let secs = ts_secs.floor() as i64;
-    let d = UNIX_EPOCH + std::time::Duration::new(secs as u64, 0);
-    let total_secs = d.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    // A timestamp before 1970 is negative; adding it to `UNIX_EPOCH` as a
+    // `Duration` panicked. The calendar maths below is already signed, so the
+    // epoch second count is used directly.
+    let total_secs = secs;
 
     // Break the epoch second count into calendar fields (UTC), using the
     // civil-from-days algorithm (accurate for the full i64 range, incl. leap years).
@@ -16199,8 +16449,10 @@ fn random_next_f64() -> f64 {
 
 fn random_int_builtin(a: i64, b: i64) -> Result<Value, String> {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let span = (hi - lo + 1) as u64;
-    let value = lo + (random_next_u64() % span) as i64;
+    // The span can exceed u64 when the range covers the whole i64 range, so it
+    // is computed in u128 and the result is taken modulo that.
+    let span = (hi as i128 - lo as i128 + 1) as u128;
+    let value = (lo as i128 + (random_next_u64() as u128 % span) as i128) as i64;
     Ok(Value::Int(value))
 }
 
@@ -17587,7 +17839,32 @@ fn eval_expr(expr: &str, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
     eval_ast(&ast, ctx)
 }
 
+thread_local! {
+    /// How deep `eval_ast` currently is on this thread. A left-nested chain like
+    /// `0 + 1 + 1 + …` is parsed iteratively but evaluated recursively, so a long
+    /// enough sum overflowed the stack.
+    static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Deepest expression nesting the evaluator will walk before reporting an error.
+const MAX_EVAL_DEPTH: usize = 2000;
+
 fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
+    let depth = EVAL_DEPTH.with(|d| {
+        let v = d.get() + 1;
+        d.set(v);
+        v
+    });
+    if depth > MAX_EVAL_DEPTH {
+        EVAL_DEPTH.with(|d| d.set(d.get() - 1));
+        return Err("Expression is too deeply nested to evaluate".to_string());
+    }
+    let out = eval_ast_inner(expr, ctx);
+    EVAL_DEPTH.with(|d| d.set(d.get() - 1));
+    out
+}
+
+fn eval_ast_inner(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
     match expr {
         Expr::Int(v) => Ok(Value::Int(*v)),
         Expr::Float(v) => Ok(Value::Float(*v)),
@@ -18700,11 +18977,13 @@ fn eq_values(a: &Value, b: &Value) -> bool {
                     .all(|(left, right)| eq_values(left, right))
         }
         (Value::SetShared(x), Value::SetShared(y)) => {
-            x.len() == y.len()
-                && x.iter().all(|item| {
-                    let key = format!("{}", item);
-                    y.iter().any(|other| format!("{}", other) == key && eq_values(item, other))
-                })
+            if x.len() != y.len() {
+                return false;
+            }
+            // Hash the right-hand set once: the old form compared every item with
+            // every other one, which is quadratic on large sets.
+            let keys: HashSet<String> = y.iter().map(|v| format!("{}", v)).collect();
+            x.iter().all(|item| keys.contains(&format!("{}", item)))
         }
         (Value::DictShared(x), Value::DictShared(y)) => {
             x.len() == y.len()
@@ -18801,27 +19080,37 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            let two = if self.i + 1 < bytes.len() {
-                Some(&self.src[self.i..self.i + 2])
-            } else {
-                None
-            };
-            if let Some(sym) = two {
-                if ["==", "!=", ">=", "<=", "<<", ">>", "**"].contains(&sym) {
+            // Two-character symbols. Sliced from the byte slice rather than the
+            // string: `&self.src[i..i + 2]` panicked when the byte at `i` was the
+            // start of a multi-byte character (`~é`), because byte 2 is not a
+            // char boundary.
+            if self.i + 1 < bytes.len() {
+                let pair = &bytes[self.i..self.i + 2];
+                let sym = match pair {
+                    b"==" => Some("=="),
+                    b"!=" => Some("!="),
+                    b">=" => Some(">="),
+                    b"<=" => Some("<="),
+                    b"<<" => Some("<<"),
+                    b">>" => Some(">>"),
+                    b"**" => Some("**"),
+                    _ => None,
+                };
+                if let Some(sym) = sym {
                     out.push(Token::Sym(sym.to_string()));
                     self.i += 2;
                     continue;
                 }
             }
 
-            if [
-                "+", "-", "*", "/", "%", "(", ")", "[", "]", "{", "}", ",", ".", ":", ">", "<",
-                "&", "|", "^", "~", "!",
-            ]
-            .contains(&&self.src[self.i..self.i + 1])
-            {
-                out.push(Token::Sym(self.src[self.i..self.i + 1].to_string()));
-                self.i += 1;
+            let ch = self.src[self.i..].chars().next().unwrap_or('\0');
+            if matches!(
+                ch,
+                '+' | '-' | '*' | '/' | '%' | '(' | ')' | '[' | ']' | '{' | '}' | ','
+                    | '.' | ':' | '>' | '<' | '&' | '|' | '^' | '~' | '!'
+            ) {
+                out.push(Token::Sym(ch.to_string()));
+                self.i += ch.len_utf8();
                 continue;
             }
 
@@ -18958,11 +19247,18 @@ impl<'a> Lexer<'a> {
 struct ExprParser {
     tokens: Vec<Token>,
     i: usize,
+    /// How many `parse_expr` frames are open. Nested brackets recurse through
+    /// `parse_primary` → `parse_expr`, so without a ceiling 5 000 of them
+    /// overflowed the stack.
+    depth: usize,
 }
+
+/// Deepest expression nesting the parser accepts.
+const MAX_EXPR_DEPTH: usize = 200;
 
 impl ExprParser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, i: 0 }
+        Self { tokens, i: 0, depth: 0 }
     }
 
     fn is_done(&self) -> bool {
@@ -18980,7 +19276,14 @@ impl ExprParser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err("Expression is nested too deeply".to_string());
+        }
+        let out = self.parse_or();
+        self.depth -= 1;
+        out
     }
 
     /// Parse an expression but STOP at a top-level `if` keyword (used for the
@@ -21735,6 +22038,11 @@ fn split_inline_param_specs(rest: &str) -> Vec<String> {
             i += 1;
         }
         let name_end = i;
+        if name_end == name_start {
+            // No progress: a stray `=` (e.g. `==`). Skip it so the loop terminates.
+            i += 1;
+            continue;
+        }
         let name = rest[name_start..name_end].to_string();
 
         // Optional `= default`.
