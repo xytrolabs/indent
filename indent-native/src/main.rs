@@ -411,7 +411,12 @@ where
     std::thread::Builder::new()
         .name(name.to_string())
         .stack_size(stack)
-        .spawn(body)
+        .spawn(move || {
+            // The new thread has its own stack, so the guard has to be told
+            // where it starts and how big it is.
+            record_stack_base(stack);
+            body();
+        })
         .map_err(|e| format!("could not start background task: {e}"))
 }
 
@@ -7520,17 +7525,92 @@ fn budget_error() -> String {
 /// the whole check inline: `bench_calls` `add + assign` went 18.5 ns → 22.1 ns per
 /// call, because the error path and its `format!` were being laid out inside the
 /// hottest function in the interpreter.
+thread_local! {
+    /// Where this thread's stack starts, and how many bytes of it the
+    /// interpreter may use before it stops.
+    ///
+    /// Recorded once at the top of `main` and once inside every spawned thread.
+    /// Zero means "not recorded", which makes the stack check a no-op.
+    static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STACK_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Record where this thread's stack starts and how much of it may be used.
+fn record_stack_base(stack_size: usize) {
+    let anchor = 0u8;
+    let here = &anchor as *const u8 as usize;
+    STACK_BASE.with(|b| b.set(here));
+    // Leave a quarter of the stack for the error path and the runtime.
+    STACK_BUDGET.with(|b| b.set(stack_size / 4 * 3));
+}
+
+/// The main thread's stack size, in bytes.
+///
+/// Linux reports it in `/proc/self/limits`; elsewhere the usual 8 MB is assumed.
+/// A thread spawned by `spawn_task_thread` knows its own size and passes it in.
+fn main_stack_size() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/limits") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Max stack size") {
+                    if let Some(first) = rest.split_whitespace().next() {
+                        if let Ok(bytes) = first.parse::<usize>() {
+                            return bytes;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    8 * 1024 * 1024
+}
+
+/// Is there still room on this thread's stack?
+///
+/// Out of line: this is only reached when the frame count is not enough to be
+/// sure — `--max-depth 0` disables it, and a very large limit would still
+/// overflow the stack.
+#[inline(never)]
+fn stack_ok_slow() -> bool {
+    let anchor = 0u8;
+    let here = &anchor as *const u8 as usize;
+    let base = STACK_BASE.with(|b| b.get());
+    let budget = STACK_BUDGET.with(|b| b.get());
+    if base == 0 || budget == 0 {
+        return true;
+    }
+    // Stacks grow down: the further `here` is below the base, the more is used.
+    base.saturating_sub(here) < budget
+}
+
 #[inline(always)]
 fn depth_ok(depth: usize) -> bool {
-    // Checked at every call. Sampling every eight frames let a `repeat` inside a
-    // recursive function slip past the limit: the loop pushes a frame of its own,
-    // so the depth advances by two per level and can skip every multiple of eight.
-    depth as u64 <= MAX_DEPTH.load(Ordering::Relaxed)
+    let max = MAX_DEPTH.load(Ordering::Relaxed);
+    if depth as u64 > max {
+        return false;
+    }
+    // The frame count is the cheap bound, but it is not the real one: a limit of
+    // 0 disables it, and a very large limit would still overflow the stack. So
+    // the stack itself is measured — every call when the limit is disabled, and
+    // every 64 frames otherwise.
+    if max != u64::MAX && depth & 63 != 0 {
+        return true;
+    }
+    stack_ok_slow()
 }
 
 #[cold]
 #[inline(never)]
 fn depth_limit_error() -> String {
+    // Which limit was hit? The stack, when the depth limit is disabled or the
+    // stack is what ran out.
+    if MAX_DEPTH.load(Ordering::Relaxed) == u64::MAX || !stack_ok_slow() {
+        return "Call stack is nearly full — the program is nested too deeply to \
+                continue (raise the stack with `ulimit -s`, or set --max-depth to \
+                stop earlier)"
+            .to_string();
+    }
     format!(
         "Call depth limit of {} reached (raise it with --max-depth or \
          INDENT_MAX_DEPTH; 0 means no limit)",
@@ -23727,6 +23807,9 @@ fn budget_value(args: &[String], i: &mut usize, inline: Option<&str>, name: &str
 }
 
 fn main() {
+    // Record where this thread's stack starts, so recursion can be stopped
+    // before it runs out even when `--max-depth 0` disables the depth limit.
+    record_stack_base(main_stack_size());
     let args = env::args().collect::<Vec<_>>();
     if args.len() < 2 {
         usage();
