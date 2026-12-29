@@ -29,7 +29,7 @@ at the start of the 2.4.1-exp16..exp21 optimisation work; "now" is 2.5.1 (re-mea
 | `call_0arg` | 3.21x | **1.46x** | |
 | `dict_read_hit` | 1.21x | **1.40x** | |
 | `call_1arg` | 4.37x | **1.25x** | |
-| `list_append` | 0.96x | **1.23x** | was 1.02x in 2.5.0 |
+| `list_append` | 0.96x | **1.02x** | unchanged since 2.5.0 (A/B: 1.016x) |
 | `int_to_str` | 1.65x | **1.11x** | |
 | `dict_insert` | 1.38x | **1.05x** | |
 | `list_index_read` | 0.95x | **1.04x** | |
@@ -44,9 +44,11 @@ Indent is at parity or ahead on 4 of 16 operations and 1.0–1.6x behind on the 
 `call_0arg` 3.21x → 1.46x. The worst measured operation is now `str_concat` at 1.96x.
 
 > Per-op costs in the 20–120 ns range move ~10% with background load, so a row that
-> shifts by a tenth of an x is noise rather than a regression. `list_append` is the one
-> row that moved the wrong way since 2.5.0 (1.02x → 1.23x) and is worth re-measuring on
-> an idle machine before treating it as real.
+> shifts by a tenth of an x is noise rather than a regression. `list_append` read 1.23x
+> in one best-of-5 sample and looked like a regression; an interleaved A/B against the
+> 2.5.0 binary (15 reps, both pinned to one core, alternating order) put the paired
+> ratio at **1.016x** median / 1.007x mean, so the row is unchanged and the 1.23x was
+> load. Re-measure a suspicious row that way before acting on it.
 
 ## 2. Memory (peak RSS) and time
 
