@@ -14,6 +14,15 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
 BIN="${1:-$ROOT/indent-native/target/release/indent}"
 cd "$ROOT" || exit 1
 
+# The suite imports the std modules (`json`, `ai`, `datetime`, `discord`, …), and
+# the interpreter looks for them in the *installed* std folder under $HOME. A
+# machine that has run the installer has that folder; a CI runner does not, so
+# ten test files failed with "Cannot import module 'json': file not found" while
+# the same suite passed locally. Point the search at the repo's own std/ so the
+# suite tests the tree it was checked out from, not whatever is installed.
+INDENT_PATH="$ROOT/std${INDENT_PATH:+:$INDENT_PATH}"
+export INDENT_PATH
+
 # Start the mock fixture the ai tests need, so the gate is self-contained. If one
 # is already listening the bind fails harmlessly and the running one is used; the
 # suite's own health check decides what to do either way.
