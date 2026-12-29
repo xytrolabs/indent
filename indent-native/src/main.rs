@@ -13880,7 +13880,6 @@ fn invoke_builtin(callee: &str, positional: &[Value]) -> Option<Result<Value, St
             // Check the result size before allocating: a huge count aborts the
             // process (Rust aborts when an allocation fails), which `do`/`catch`
             // cannot catch.
-            const MAX_VALUE_BYTES: usize = 1 << 30;
             if text.len().saturating_mul(count) > MAX_VALUE_BYTES {
                 return Some(Err(format!(
                     "repeat_str: result would be {} bytes, over the {} byte limit",
@@ -17929,6 +17928,11 @@ thread_local! {
 /// Deepest expression nesting the evaluator will walk before reporting an error.
 const MAX_EVAL_DEPTH: usize = 2000;
 
+/// Largest single value the runtime will build. Rust aborts when an allocation
+/// fails, and `do` / `catch` cannot catch an abort, so every operation that can
+/// grow a value by a caller-supplied amount checks the result size first.
+const MAX_VALUE_BYTES: usize = 1 << 30;
+
 fn eval_ast(expr: &Expr, ctx: &mut ExecContext<'_>) -> Result<Value, String> {
     let depth = EVAL_DEPTH.with(|d| {
         let v = d.get() + 1;
@@ -18878,11 +18882,29 @@ fn eval_binary(op: BinaryOp, a: Value, b: Value, ctx: &mut ExecContext<'_>) -> R
             match (&a, &b) {
                 (Value::StrShared(s), Value::Int(n)) | (Value::Int(n), Value::StrShared(s)) => {
                     let count = if *n < 0 { 0 } else { *n as usize };
+                    // Check the result size before allocating: a huge count aborts
+                    // the process (Rust aborts when an allocation fails), which
+                    // `do`/`catch` cannot catch. `repeat_str` already guards this;
+                    // the `*` operator is the same operation by another name.
+                    let total = s.len().saturating_mul(count);
+                    if total > MAX_VALUE_BYTES {
+                        return Err(format!(
+                            "string repeat: result would be {} bytes, over the {} byte limit",
+                            total, MAX_VALUE_BYTES
+                        ));
+                    }
                     Ok(Value::Str(s.repeat(count)))
                 }
                 (Value::ListShared(l), Value::Int(n)) | (Value::Int(n), Value::ListShared(l)) => {
                     let count = if *n < 0 { 0 } else { *n as usize };
-                    let mut out = Vec::with_capacity(l.len() * count);
+                    let total = l.len().saturating_mul(count);
+                    if total > MAX_VALUE_BYTES {
+                        return Err(format!(
+                            "list repeat: result would be {} elements, over the {} element limit",
+                            total, MAX_VALUE_BYTES
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(total);
                     for _ in 0..count {
                         out.extend(l.iter().cloned());
                     }

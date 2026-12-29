@@ -43,4 +43,9 @@ python3 benchmarks/check_baselines.py > /tmp/gate/baselines.log 2>&1
 echo "rc=$?" | tee -a "$LOG"
 tail -5 /tmp/gate/baselines.log | tee -a "$LOG"
 
+step "fuzz"
+python3 scripts/ci/fuzz-programs.py --count 200 --seed 1 > /tmp/gate/fuzz.log 2>&1
+echo "rc=$?" | tee -a "$LOG"
+tail -5 /tmp/gate/fuzz.log | tee -a "$LOG"
+
 step "done"
