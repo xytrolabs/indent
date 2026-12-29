@@ -162,6 +162,12 @@ jobs:
     name: Smoke Test ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     needs: build
+    # A cancelled matrix leg (a runner that never started) is not a failure, but
+    # the default `needs:` rule skips this job anyway — and then `publish` skips
+    # with it, so the release has to be created by hand. `!failure()` runs the
+    # smoke tests whenever nothing actually failed, so the artifacts that *were*
+    # built still get verified and published.
+    if: ${{ !failure() }}
     strategy:
       fail-fast: false
       matrix:
@@ -380,6 +386,9 @@ jobs:
     name: Publish Release
     runs-on: ubuntu-latest
     needs: [build, smoke-artifacts]
+    # Same reason as `smoke-artifacts`: a cancelled build leg must not stop the
+    # release from being published with the artifacts that did build.
+    if: ${{ !failure() }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
