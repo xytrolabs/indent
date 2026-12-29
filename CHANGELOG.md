@@ -1,5 +1,51 @@
 # Indent Changelog
 
+## 2.5.1-exp2 — 2026-12-28 (experimental — the stack guard, and a fuzzer in the gate)
+
+Second experimental build of 2.5.1. Two things: the depth limit now measures the real
+stack instead of counting frames, and the interpreter is fuzzed on every gate run.
+
+### `--max-depth 0` no longer overflows the stack
+
+`--max-depth 0` disables the depth limit, and a recursive function then ran until the
+Rust stack overflowed — an abort the program cannot catch. The frame count was never
+the real bound: a limit of 0 removes it, and a very large limit would still overflow.
+
+The interpreter now records where each thread's stack starts (at the top of `main`, and
+inside every spawned thread) and how much of it may be used, and `depth_ok` measures the
+stack itself: every call when the limit is disabled, every 64 frames otherwise. The
+error names the stack rather than a depth limit when that is what ran out.
+
+`05_recursion_in_repeat.idnt` with `--max-depth 0` now reports "Call stack is nearly
+full" instead of aborting; the default `--max-depth 500` still reports the depth limit.
+
+### `"a" * 900000000000` is an error, not an abort
+
+`repeat_str` and `join` check the result size before allocating, but the `*` operator is
+the same operation by another name and went straight to `s.repeat(count)`. Rust aborts
+when an allocation fails, and `do` / `catch` cannot catch an abort, so
+`say "a" * 900000000000` ended the process with `memory allocation of 900000000000 bytes
+failed`. The list arm had the same hole through `Vec::with_capacity(l.len() * count)`.
+
+Both arms now check the result size against the same 1 GB limit `repeat_str` uses, and
+that limit is one module-level constant instead of a local copy.
+
+### The interpreter is fuzzed in the gate
+
+`scripts/ci/fuzz-programs.py` generates hostile but syntactically valid Indent — deep
+brackets, deep binary chains, huge ints and strings, mixed-type sorts, empty-argument
+builtins, recursion inside `repeat`, deep containers, conversions, index and dict edge
+cases, random expressions — and runs each program under a wall clock. A clean Indent
+error is a pass; a Rust panic, abort, segfault, stack overflow, allocation failure or
+hang is a failure.
+
+It found the `*` abort above on its first run: nine of 400 programs. After the fix, 400
+programs at the same seed produce no crashes, and seeds 3–6 at 300 programs each produce
+no crashes, hangs or VM/tree-walker divergences. `--divergence` compares the two engines;
+`--keep` saves every program; `--seed` reproduces a run.
+
+The gate (`scripts/ci/then-gate.sh`) now runs 200 programs at seed 1 after the baselines.
+
 ## 2.5.1-exp1 — 2026-12-27 (experimental — safe mode, stack overflows, and a set of panics)
 
 First experimental build of 2.5.1. A user building Indent into a game engine (a fork called
