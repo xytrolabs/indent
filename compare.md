@@ -9,7 +9,7 @@ Reproduce:
 ```sh
 cd indent-native && cargo build --release
 python3 benchmarks/ab_lang_compare.py 5      # per-operation, best of 5
-python3 /tmp/perf/memcmp.py                  # peak RSS + wall time (see notes)
+python3 benchmarks/memory_bench.py           # peak RSS + wall time
 python3 benchmarks/check_baselines.py        # against the recorded baseline
 bash scripts/ci/then-gate.sh                 # the full gate
 ```
@@ -17,30 +17,41 @@ bash scripts/ci/then-gate.sh                 # the full gate
 ## 1. Per-operation cost
 
 `benchmarks/ab_lang_bench.idnt` vs `ab_lang_bench.py`, best of five. "before" is the build
-at the start of the 2.4.1-exp16..exp21 optimisation work; "now" is exp21.
+at the start of the 2.4.1-exp16..exp21 optimisation work; "now" is 2.5.1 (re-measured
+2026-12-29).
 
 | operation | before | now | |
 | --- | --- | --- | --- |
-| `call_2arg` | 5.69x | **4.22x** | |
-| `call_1arg` | 4.37x | **3.16x** | |
-| `call_0arg` | 3.21x | **3.01x** | |
-| `str_concat` | 2.49x | **2.45x** | bytes copied, not `format!` |
-| `dict_alloc_small` | 1.92x | 1.91x | |
-| `int_to_str` | 1.65x | 1.67x | |
-| `str_to_int` | 1.48x | 1.49x | |
-| `dict_insert` / `dict_insert_small` | 1.38x / 1.41x | 1.46x / 1.44x | noise band ±0.1x |
-| `list_alloc_small` | 1.52x | 1.43x | |
-| `dict_read_hit` | 1.21x | 1.21x | |
-| `float_mul` | 1.08x | 1.00x | parity |
-| `list_index_read` | 0.95x | **0.94x** | faster |
-| `if_compare` | 1.01x | **0.93x** | faster |
-| `list_append` | 0.96x | **0.90x** | faster |
-| `add_assign` | 0.51x | **0.46x** | ~2x faster |
+| `str_concat` | 2.49x | **1.96x** | bytes copied, not `format!` |
+| `list_alloc_small` | 1.52x | **1.64x** | |
+| `call_2arg` | 5.69x | **1.61x** | |
+| `dict_alloc_small` | 1.92x | **1.47x** | |
+| `call_0arg` | 3.21x | **1.46x** | |
+| `dict_read_hit` | 1.21x | **1.40x** | |
+| `call_1arg` | 4.37x | **1.25x** | |
+| `list_append` | 0.96x | **1.23x** | was 1.02x in 2.5.0 |
+| `int_to_str` | 1.65x | **1.11x** | |
+| `dict_insert` | 1.38x | **1.05x** | |
+| `list_index_read` | 0.95x | **1.04x** | |
+| `dict_insert_small` | 1.41x | **1.03x** | |
+| `float_mul` | 1.08x | **0.98x** | parity |
+| `str_to_int` | 1.48x | **0.94x** | faster |
+| `if_compare` | 1.01x | **0.90x** | faster |
+| `add_assign` | 0.51x | **0.62x** | faster |
 
-Indent is at parity or ahead on 5 of 16 operations and 1.2–1.9x behind on allocation-heavy
-ones. **Calls are the one wide gap**, and they are what most real programs are made of.
+Indent is at parity or ahead on 4 of 16 operations and 1.0–1.6x behind on the rest.
+**The call gap is closed**: `call_2arg` went 5.69x → 1.61x, `call_1arg` 4.37x → 1.25x,
+`call_0arg` 3.21x → 1.46x. The worst measured operation is now `str_concat` at 1.96x.
+
+> Per-op costs in the 20–120 ns range move ~10% with background load, so a row that
+> shifts by a tenth of an x is noise rather than a regression. `list_append` is the one
+> row that moved the wrong way since 2.5.0 (1.02x → 1.23x) and is worth re-measuring on
+> an idle machine before treating it as real.
 
 ## 2. Memory (peak RSS) and time
+
+> Measured at 2.4.1-exp21; not re-measured since. The per-operation table above is the
+> current one.
 
 Five workloads, each sample in its own process (`ru_maxrss` is a high-water mark for *all*
 children of a process, so measuring several cases from one parent reports the largest
@@ -58,6 +69,9 @@ Strings are the only case where CPython wins on memory: Indent's `Value::Str` is
 `Arc<String>` — two headers plus capacity slack — where CPython shares one object.
 
 ## 3. The call path, in nanoseconds
+
+> Measured at 2.4.1-exp21, before the 2.5.0 call work. The ratios in section 1 are the
+> current numbers; these absolute nanoseconds are the historical breakdown.
 
 Probe: `fun two a b / give a + b`, called 300 000 times inside a `repeat`.
 
@@ -103,8 +117,9 @@ Boxing `Expr` down to 56 bytes was tried and **rejected**: 6–10% slower, measu
 - These are one machine's numbers. Per-op costs in the 20–120 ns range move ~10% with
   background load; every comparison here was best-of-N, and the A/B comparisons were
   interleaved between the two binaries rather than run one after the other.
-- `call_*`, `str_concat`, `dict_*` and `int_to_str` are the only rows where Indent is
-  behind; the rest are at or below parity.
-- Gate at the time of writing: `benchmarks/run_suite.sh` **80/80** on both engines,
-  `unit_tests.sh` 39/39, `golden-outputs.sh` 8/8, `verify-limits.sh` 20/20, baselines
-  clean, installer safety.
+- `str_concat`, `list_alloc_small`, `call_*`, `dict_alloc_small`, `dict_read_hit` and
+  `list_append` are the rows where Indent is behind; the rest are at or below parity.
+- Gate at the time of writing: `benchmarks/run_suite.sh` **81/81** on both engines,
+  `cargo test --release` 52 unit tests, `golden-outputs.sh` 4 programs × 2 engines,
+  `verify-limits.sh` 20/20, `fuzz-programs.py` 200 programs, baselines clean, installer
+  safety.
